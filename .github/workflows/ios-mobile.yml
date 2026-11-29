@@ -103,3 +103,14 @@ jobs:
             -exportPath build/export "${AUTH[@]}" | tail -30
           rm -f "$KEY"
           echo "Sent to TestFlight — it shows up in App Store Connect after Apple processes it (5–30 minutes)."
+
+      - name: Remove the temporary Development certificate (Apple allows only a few)
+        if: always() && env.HAS_APPLE == 'true'
+        continue-on-error: true
+        env:
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+          KEY_P8: ${{ secrets.APPSTORE_KEY_P8 }}
+        run: |
+          python3 -m pip install --quiet --break-system-packages 'pyjwt[crypto]' || python3 -m pip install --quiet 'pyjwt[crypto]'
+          python3 .github/asc-cleanup-dev-certs.py
