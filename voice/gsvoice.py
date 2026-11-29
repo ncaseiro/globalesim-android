@@ -63,6 +63,9 @@ DEFAULTS = {
     "sms_hook_token": "", "messaging_profile_id": "",
     # two-way texting (business lines whose company has texting switched on — needs an approved 10DLC campaign at Telnyx)
     "sms_limits": {"per_day": 300, "per_min": 20}, "mms_max_bytes": 2000000,
+    # texts included each month per company (sent texts; a picture message counts as sms_mms_weight); packs add more.
+    # Complimentary / invoiced / free companies have no monthly cap (the per-number limits above still apply).
+    "sms_included": 1000, "sms_mms_weight": 3,
     "ami_host": "127.0.0.1", "ami_port": 5038, "ami_user": "gsvoice", "ami_secret": "",
 }
 
@@ -144,7 +147,9 @@ def db():
     con.execute("CREATE INDEX IF NOT EXISTS texts_thread ON texts(sip_user, did, peer, id)")
     con.execute("CREATE TABLE IF NOT EXISTS sms_optout (did TEXT, peer TEXT, at TEXT, PRIMARY KEY (did, peer))")
     cc = {r[1] for r in con.execute("PRAGMA table_info(companies)")}
-    if "sms_on" not in cc: con.execute("ALTER TABLE companies ADD COLUMN sms_on INTEGER DEFAULT 0")
+    for col, typ in (("sms_on", "INTEGER DEFAULT 0"), ("sms_status", "TEXT DEFAULT ''"), ("sms_info", "TEXT"), ("sms_ref", "TEXT")):
+        if col not in cc: con.execute(f"ALTER TABLE companies ADD COLUMN {col} {typ}")
+    con.execute("CREATE TABLE IF NOT EXISTS sms_packs (id INTEGER PRIMARY KEY, company_id INTEGER, texts INTEGER, period_start TEXT, created_at TEXT, ref TEXT UNIQUE)")
     con.execute("UPDATE companies SET billing='free' WHERE comp=1 AND (billing IS NULL OR billing='paypal')")
     if "company_id" not in {r[1] for r in con.execute("PRAGMA table_info(topups)")}:
         con.execute("ALTER TABLE topups ADD COLUMN company_id INTEGER")
@@ -1591,6 +1596,7 @@ def company_json(con, co):
     d["voices"] = voices()
     d["greeting_main"] = os.path.exists(greet_file(co["id"], "main") + ".wav")
     d["departments"] = dept_list(con, co["id"])
+    d["sms_usage"] = sms_usage(con, co); d["sms_info"] = json.loads(co["sms_info"] or "null") if "sms_info" in co.keys() else None
     d["moh"] = [f[:-4] for f in moh_files(co["id"])]
     d["greeting_closed"] = os.path.exists(greet_file(co["id"], "closed") + ".wav")
     return d
@@ -1766,17 +1772,31 @@ def sms_boxes(con, c):
             out.append((d["did"], co["main_user"], "dept:" + (d["name"] or "")))
     return out
 
+def sms_usage(con, co):
+    """This month's sent texts of a company (a picture message counts sms_mms_weight) against included + packs."""
+    ps = period_start(co["period_anchor"]).isoformat()
+    w = int(C.get("sms_mms_weight", 3))
+    used = con.execute("SELECT COALESCE(SUM(CASE WHEN COALESCE(t.media,0)>0 THEN ? ELSE 1 END),0) FROM texts t JOIN customers c ON c.sip_user=t.sip_user "
+                       "WHERE c.company_id=? AND t.direction='out' AND t.status<>'failed' AND t.received_at>=?", (w, co["id"], ps)).fetchone()[0]
+    extra = con.execute("SELECT COALESCE(SUM(texts),0) FROM sms_packs WHERE company_id=? AND period_start=?", (co["id"], ps)).fetchone()[0]
+    unlimited = bool(co["comp"]) or (co["billing"] or "paypal") in ("free", "invoice")
+    inc = 0 if unlimited else int(C.get("sms_included", 1000))
+    return {"used": used, "included": inc, "extra": extra, "unlimited": unlimited, "left": None if unlimited else max(0, inc + extra - used), "period_start": ps}
+
 def sms_why_not(con, c):
     """'' if this line may send texts, else the reason (shown to the person)."""
     co = co_of(con, c)
     if not co: return "Sending texts is available on business lines."
-    if not co["sms_on"]: return "Sending texts isn't switched on for your company yet."
+    if not co["sms_on"]:
+        if (co["sms_status"] or "") == "pending": return "Texting is waiting for carrier approval (usually a few days, up to 2 weeks)."
+        return "Sending texts isn't switched on for your company. The owner can add texting in Business settings."
     if c["status"] != "active" or co["status"] != "active": return "This line is paused."
     return ""
 
 def sms_json(con, c):
-    why = sms_why_not(con, c)
-    return {"can_send": not why, "why": why, "from": [{"did": d, "box": b} for d, _, b in sms_boxes(con, c) if not why]}
+    why = sms_why_not(con, c); co = co_of(con, c)
+    return {"can_send": not why, "why": why, "from": [{"did": d, "box": b} for d, _, b in sms_boxes(con, c) if not why],
+            "usage": sms_usage(con, co) if co else None}
 
 def sms_send(con, c, frm, to, body, media, by):
     """Send a text (with pictures) from one of this line's numbers. Raises ApiError with a plain reason."""
@@ -1806,6 +1826,9 @@ def sms_send(con, c, frm, to, body, media, by):
         if not raw or len(raw) > int(C.get("mms_max_bytes", 2000000)): raise ApiError(400, "That picture is too big (2 MB at most).")
         files.append(mms_save(raw, ct, "o"))
     if not body and not files: raise ApiError(400, "Type a message or add a picture.")
+    co = co_of(con, c); u_ = sms_usage(con, co)
+    if not u_["unlimited"] and u_["left"] < (int(C.get("sms_mms_weight", 3)) if files else 1):
+        raise ApiError(429, "Your company's texts for this month are used up. The account owner can add more texts in Business settings.")
     msg = {"from": "+" + frm, "to": "+" + to, "text": body}
     if C["messaging_profile_id"]: msg["messaging_profile_id"] = C["messaging_profile_id"]
     if files: msg["media_urls"] = [f"https://{C['sip_domain']}/api/mms/{f['f']}" for f in files]
@@ -1815,7 +1838,8 @@ def sms_send(con, c, frm, to, body, media, by):
     tid = cur.lastrowid; con.commit()
     try:
         r = telnyx("POST", "/messages", msg)
-    except ApiError as e:
+    except (ApiError, OSError) as e:
+        if not isinstance(e, ApiError): sys.stderr.write("sms send %r\n" % e); e = ApiError(502, "the texting service could not be reached — try again in a minute")
         detail = e.msg
         try: detail = json.loads(e.msg.split("telnyx: ", 1)[1])["errors"][0].get("detail") or detail
         except Exception: pass
@@ -2696,7 +2720,25 @@ def api_route(method, path, q, body):
             if sub == "" and method == "GET": return company_json(con, co)
             if sub == "sms" and method == "POST":          # admin: two-way texting on/off (turn on once the company's 10DLC campaign is approved)
                 on = 1 if body.get("on") else 0
-                con.execute("UPDATE companies SET sms_on=? WHERE id=?", (on, cid)); event(con, "admin", "sms_on" if on else "sms_off", f"company {cid}"); con.commit()
+                con.execute("UPDATE companies SET sms_on=?, sms_status=? WHERE id=?", (on, "on" if on else "off", cid)); event(con, "admin", "sms_on" if on else "sms_off", f"company {cid}"); con.commit()
+                return company_json(con, company(con, cid))
+            if sub == "sms_request" and method == "POST":  # website: the owner paid for texting and sent the 10DLC details → waiting for approval
+                info = body.get("info") if isinstance(body.get("info"), dict) else {}
+                st = "on" if co["sms_on"] else "pending"
+                con.execute("UPDATE companies SET sms_status=?, sms_info=?, sms_ref=? WHERE id=?", (st, json.dumps(info)[:20000], str(body.get("ref") or "")[:80], cid))
+                event(con, "admin", "sms_request", f"company {cid} {co['name']}"); con.commit()
+                return company_json(con, company(con, cid))
+            if sub == "sms_pack" and method == "POST":     # website: a paid pack of extra texts for this month
+                n = int(body.get("texts") or 0); ref = str(body.get("ref") or "")[:80]
+                if not 0 < n <= 100000: raise ApiError(400, "bad texts")
+                if not ref or not con.execute("SELECT 1 FROM sms_packs WHERE ref=?", (ref,)).fetchone():
+                    con.execute("INSERT INTO sms_packs (company_id, texts, period_start, created_at, ref) VALUES (?,?,?,?,?)",
+                                (cid, n, period_start(co["period_anchor"]).isoformat(), iso(now()), ref or None))
+                    event(con, "admin", "sms_pack", f"company {cid} +{n}"); con.commit()
+                return company_json(con, company(con, cid))
+            if sub == "sms_cancel" and method == "POST":   # website: texting subscription ended → receive only
+                con.execute("UPDATE companies SET sms_on=0, sms_status='canceled' WHERE id=?", (cid,))
+                event(con, "admin", "sms_cancel", f"company {cid} {str(body.get('why') or '')[:100]}"); con.commit()
                 return company_json(con, company(con, cid))
             if sub == "departments" and len(p) == 5 and p[4] == "number" and p[3].isdigit() and method == "POST":   # admin: a department's direct number
                 dept_number(con, co, int(p[3]), str(body.get("number") or "")); con.commit()
