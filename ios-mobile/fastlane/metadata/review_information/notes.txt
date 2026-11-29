@@ -1,0 +1,5 @@
+Sign in: enter appreview@globalesim.tel → "Email me a sign-in code" → enter the 6-digit code given in the Password field (no email is sent for this review account).
+The review account has a US phone line (its number is on the Home tab): open the Keypad tab and call any US phone, for example your own. Call the account's number from another phone with the app closed to see the incoming-call notification (tap it to answer).
+GlobaleSIM Mobile is the companion app for an existing GlobaleSIM Mobile plan. Nothing is sold inside the app: plans, data and extra numbers are managed on our website, and the app hides all purchase buttons on iPhone.
+Microphone: used only for calls. Location: used only when the person dials 911 (sent to the emergency service), or to show the local emergency number abroad.
+Support: support@globalesim.tel
