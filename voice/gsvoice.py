@@ -608,6 +608,14 @@ def dept_number(con, co, dept_id, number):
 # ---------------------------------------------------------------- iPhone call notifications (Apple push, APNs)
 # gsvoice.json "apns": {"key_file": "/etc/gsvoice/apns.p8", "key_id": "...", "team_id": "...", "topic": "tel.globalesim.app",
 #                       "host": "api.push.apple.com"}.  No extra Python packages: openssl signs, curl speaks HTTP/2.
+# Two iPhone apps share the same Apple key: GlobaleSIM (tel.globalesim.app) and GlobaleSIM Mobile (tel.globalesim.mobile).
+# Each phone's push address is saved with the app it came from (push_platform "ios" / "ios-mobile").
+APNS_TOPICS = {"ios": "tel.globalesim.app", "ios-mobile": "tel.globalesim.mobile"}
+
+def apns_topic(platform):
+    ap = C.get("apns") or {}
+    if platform == "ios-mobile": return (ap.get("topics") or {}).get(platform) or APNS_TOPICS[platform]
+    return (ap.get("topics") or {}).get("ios") or ap.get("topic") or APNS_TOPICS["ios"]
 _APNS_JWT = [0, ""]
 
 def _b64u(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
@@ -633,12 +641,13 @@ def apns_ready():
     return bool(ap.get("key_file") and ap.get("key_id") and ap.get("team_id") and os.path.exists(ap["key_file"]))
 
 def apns_send_many(items):
-    """items: [(token, payload dict, collapse id)] — sent in parallel, waits at most ~5 s. Returns {token: http status}."""
+    """items: [(token, payload dict, collapse id[, platform])] — sent in parallel, waits at most ~5 s. Returns {token: http status}."""
     if not items or not apns_ready(): return {}
     ap = C["apns"]; jwt = apns_jwt(); host = ap.get("host", "api.push.apple.com"); procs = []
-    for tok, payload, coll in items:
+    for it in items:
+        tok, payload, coll = it[:3]; topic = apns_topic(it[3] if len(it) > 3 else "ios")
         cmd = ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--http2", "-m", "5",
-               "-H", f"authorization: bearer {jwt}", "-H", f"apns-topic: {ap.get('topic', 'tel.globalesim.app')}",
+               "-H", f"authorization: bearer {jwt}", "-H", f"apns-topic: {topic}",
                "-H", "apns-push-type: alert", "-H", "apns-priority: 10", "-H", f"apns-expiration: {int(time.time()) + 40}",
                "-H", f"apns-collapse-id: {coll}", "-d", json.dumps(payload), f"{ap.get('base', 'https://' + host)}/3/device/{tok}"]
         procs.append((tok, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)))
@@ -663,11 +672,11 @@ def pushwait_main(a, args):
     callid = a.cmd("GET VARIABLE GS_CALLID").partition("(")[2].rstrip(")") or "0"
     if not users or not apns_ready(): return
     with db() as con:
-        rows = con.execute(f"SELECT sip_user, push_token FROM customers WHERE status='active' AND push_token IS NOT NULL AND push_token<>'' AND sip_user IN ({','.join('?' * len(users))})", users).fetchall()
+        rows = con.execute(f"SELECT sip_user, push_token, push_platform FROM customers WHERE status='active' AND push_token IS NOT NULL AND push_token<>'' AND sip_user IN ({','.join('?' * len(users))})", users).fetchall()
     if not rows: return
     a.cmd("EXEC Ringing")
     t0 = time.time()
-    res = apns_send_many([(r["push_token"], call_push_payload(caller, callid), f"call-{callid}") for r in rows])
+    res = apns_send_many([(r["push_token"], call_push_payload(caller, callid), f"call-{callid}", r["push_platform"] or "ios") for r in rows])
     gone = [t for t, st in res.items() if st in (400, 410)]
     if gone:
         with db() as con: con.executemany("UPDATE customers SET push_token=NULL WHERE push_token=?", [(t,) for t in gone]); con.commit()
@@ -3280,9 +3289,9 @@ if __name__ == "__main__":
         if not apns_ready(): print("Apple push is not set up yet (run apns-setup.sh)"); sys.exit(1)
         apns_jwt(); print("Apple push key OK")
         if len(sys.argv) > 2:
-            with db() as con: r = con.execute("SELECT push_token FROM customers WHERE sip_user=? OR did=? OR email=?", (sys.argv[2],) * 3).fetchone()
+            with db() as con: r = con.execute("SELECT push_token, push_platform FROM customers WHERE sip_user=? OR did=? OR email=?", (sys.argv[2],) * 3).fetchone()
             if not r or not r["push_token"]: print("that line has no iPhone signed in yet (open the Phone tab in the iPhone app)"); sys.exit(1)
-            st = apns_send_many([(r["push_token"], call_push_payload("", "test", "GlobaleSIM test", "call alerts work ✓"), "test")])
+            st = apns_send_many([(r["push_token"], call_push_payload("", "test", "GlobaleSIM test", "call alerts work ✓"), "test", r["push_platform"] or "ios")])
             print("Apple answered:", list(st.values())[0], "(200 = delivered)")
     elif sys.argv[1:2] == ["regen"]:
         with db() as con: write_pjsip(con)
