@@ -1824,7 +1824,9 @@ def sms_send(con, c, frm, to, body, media, by):
         con.commit()
         raise ApiError(502, "The text was not sent: " + str(detail)[:200])
     mid = str((r.get("data") or {}).get("id") or "")
-    con.execute("UPDATE texts SET status='sent', tx_id=? WHERE id=?", (mid or ("sent-" + secrets.token_hex(8)), tid)); con.commit()
+    try: con.execute("UPDATE texts SET status='sent', tx_id=? WHERE id=?", (mid or ("sent-" + secrets.token_hex(8)), tid))
+    except sqlite3.IntegrityError: con.execute("UPDATE texts SET status='sent' WHERE id=?", (tid,))
+    con.commit()
     return text_json(con.execute("SELECT * FROM texts WHERE id=?", (tid,)).fetchone())
 
 def text_json(r):
