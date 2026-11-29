@@ -61,6 +61,8 @@ DEFAULTS = {
     "reload_cmd": ["asterisk", "-rx", "module reload res_pjsip.so"],
     # receive-only texting: Telnyx → webhook /api/sms/in/<sms_hook_token> → Asterisk (AMI MessageSend) → the app
     "sms_hook_token": "", "messaging_profile_id": "",
+    # two-way texting (business lines whose company has texting switched on — needs an approved 10DLC campaign at Telnyx)
+    "sms_limits": {"per_day": 300, "per_min": 20}, "mms_max_bytes": 2000000,
     "ami_host": "127.0.0.1", "ami_port": 5038, "ami_user": "gsvoice", "ami_secret": "",
 }
 
@@ -135,6 +137,14 @@ def db():
     sc = {r[1] for r in con.execute("PRAGMA table_info(stock)")}
     for col in ("available_at", "prev_email"):
         if col not in sc: con.execute(f"ALTER TABLE stock ADD COLUMN {col} TEXT")
+    tc = {r[1] for r in con.execute("PRAGMA table_info(texts)")}
+    for col, typ in (("direction", "TEXT DEFAULT 'in'"), ("status", "TEXT DEFAULT ''"), ("media_json", "TEXT"), ("seen", "INTEGER DEFAULT 0"),
+                     ("by_user", "TEXT"), ("err", "TEXT")):
+        if col not in tc: con.execute(f"ALTER TABLE texts ADD COLUMN {col} {typ}")
+    con.execute("CREATE INDEX IF NOT EXISTS texts_thread ON texts(sip_user, did, peer, id)")
+    con.execute("CREATE TABLE IF NOT EXISTS sms_optout (did TEXT, peer TEXT, at TEXT, PRIMARY KEY (did, peer))")
+    cc = {r[1] for r in con.execute("PRAGMA table_info(companies)")}
+    if "sms_on" not in cc: con.execute("ALTER TABLE companies ADD COLUMN sms_on INTEGER DEFAULT 0")
     con.execute("UPDATE companies SET billing='free' WHERE comp=1 AND (billing IS NULL OR billing='paypal')")
     if "company_id" not in {r[1] for r in con.execute("PRAGMA table_info(topups)")}:
         con.execute("ALTER TABLE topups ADD COLUMN company_id INTEGER")
@@ -1620,7 +1630,7 @@ def save_greeting(con, co, kind, text, lang, voice=""):
     ok = tts(text, greet_file(co["id"], kind), lang, voice or co["voice"])
     if not ok: raise ApiError(500, "could not create the greeting audio")
 
-# ---------------------------------------------------------------- texts (receive only)
+# ---------------------------------------------------------------- texts (receive; send from business lines whose company has texting on)
 import base64, socket
 
 def ami_message(sip_user, peer, body):
@@ -1652,32 +1662,198 @@ def fmt_num(d):
     if len(d) == 11 and d[0] == "1": d = d[1:]
     return f"({d[:3]}) {d[3:6]}-{d[6:]}" if len(d) == 10 else d
 
+SMS_STOP = {"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "REVOKE", "OPTOUT"}
+SMS_START = {"START", "UNSTOP", "YES", "SUBSCRIBE"}
+MMS_EXT = {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/heic": "heic",
+           "application/pdf": "pdf", "video/mp4": "mp4", "video/3gpp": "3gp", "audio/amr": "amr", "audio/mpeg": "mp3",
+           "text/vcard": "vcf", "text/x-vcard": "vcf", "text/plain": "txt"}
+MMS_NAME = re.compile(r"[io]_[A-Za-z0-9_-]{20,64}\.[a-z0-9]{2,4}")
+
+def mms_dir():
+    d = os.path.join(C["data_dir"], "mms"); os.makedirs(d, exist_ok=True); return d
+
+def mms_save(raw, ctype, kind):
+    """Keep a picture/file of a text on this server. kind 'i' = received (private), 'o' = sent (Telnyx fetches it by its secret name)."""
+    ct = (ctype or "application/octet-stream").split(";")[0].strip().lower()
+    name = f"{kind}_{secrets.token_urlsafe(24)}.{MMS_EXT.get(ct, 'bin')}"
+    with open(os.path.join(mms_dir(), name), "wb") as f: f.write(raw)
+    return {"f": name, "type": ct, "size": len(raw)}
+
+def mms_fetch(tid, items):
+    """Download the pictures of a received text right away (Telnyx's links expire) and attach them to the text."""
+    out = []
+    for m in (items or [])[:10]:
+        url = str(m.get("url") or "")
+        if not url.startswith("https://"): continue
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "gsvoice"}), timeout=30) as r:
+                raw = r.read(10_000_001); ct = r.headers.get("Content-Type") or m.get("content_type") or ""
+            if len(raw) <= 10_000_000: out.append(mms_save(raw, ct, "i"))
+        except Exception as e: sys.stderr.write("mms fetch %r\n" % e)
+    if out:
+        with _lock, db() as con: con.execute("UPDATE texts SET media_json=? WHERE id=?", (json.dumps(out), tid)); con.commit()
+
+def sms_owner(con, num):
+    """Who gets texts sent to one of our numbers → (sip_user of the inbox, company row or None).
+    A line's own number → that line; a department's direct number or the company number → the company number's inbox."""
+    cust = con.execute("SELECT * FROM customers WHERE did=? AND status<>'canceled'", (num,)).fetchone()
+    if cust: return cust["sip_user"], co_of(con, cust)
+    d = con.execute("SELECT * FROM departments WHERE did=?", (num,)).fetchone()
+    if d:
+        co = company(con, d["company_id"])
+        if co and co["main_user"]: return co["main_user"], co
+    if C["company_did"] and num == digits(C["company_did"]) and C["test_user"]: return C["test_user"], None
+    return "", None
+
 def sms_in(payload):
-    """Telnyx 'message.received' → store, then push to the app if it's online."""
+    """Telnyx 'message.received' → store (pictures saved), STOP/START remembered, then push to the app if it's online."""
     to = digits(((payload.get("to") or [{}])[0] or {}).get("phone_number", ""))
     frm = digits((payload.get("from") or {}).get("phone_number", ""))
     text = (payload.get("text") or "").strip()[:1600]
-    media = len(payload.get("media") or [])
-    if media and not text: text = "[photo or file — not shown]"
-    elif media: text += "\n[photo or file — not shown]"
+    items = payload.get("media") or []
+    kw = re.sub(r"[^A-Z]", "", text.upper()) if len(text) <= 20 else ""
     with _lock, db() as con:
-        cust = con.execute("SELECT * FROM customers WHERE did=? AND status<>'canceled'", (to,)).fetchone()
-        user = cust["sip_user"] if cust else (C["test_user"] if C["company_did"] and to == digits(C["company_did"]) else "")
+        user, co = sms_owner(con, to)
         if not user:
             if not con.execute("SELECT 1 FROM stock WHERE number=?", (to,)).fetchone():   # pool numbers: texts for the old owner, dropped quietly
                 event(con, "", "text_unknown", f"to={to} from={frm}"); con.commit()
             return
-        if con.execute("SELECT COUNT(*) FROM texts WHERE sip_user=? AND received_at > ?", (user, iso(now() - dt.timedelta(days=1)))).fetchone()[0] >= 300:
+        if con.execute("SELECT COUNT(*) FROM texts WHERE sip_user=? AND COALESCE(direction,'in')='in' AND received_at > ?", (user, iso(now() - dt.timedelta(days=1)))).fetchone()[0] >= 300:
             return                                                # flood guard
         try:
-            cur = con.execute("INSERT INTO texts (sip_user, did, peer, body, media, received_at, tx_id) VALUES (?,?,?,?,?,?,?)",
-                              (user, to, frm, text, media, iso(now()), str(payload.get("id") or secrets.token_hex(8))))
+            cur = con.execute("INSERT INTO texts (sip_user, did, peer, body, media, received_at, tx_id, direction, status) VALUES (?,?,?,?,?,?,?,'in','received')",
+                              (user, to, frm, text, len(items), iso(now()), str(payload.get("id") or secrets.token_hex(8))))
         except sqlite3.IntegrityError:
             return                                                # Telnyx retry of a text we already have
-        con.commit(); tid = cur.lastrowid
+        tid = cur.lastrowid
+        if kw in SMS_STOP: con.execute("INSERT OR REPLACE INTO sms_optout (did, peer, at) VALUES (?,?,?)", (to, frm, iso(now())))
+        elif kw in SMS_START: con.execute("DELETE FROM sms_optout WHERE did=? AND peer=?", (to, frm))
+        con.commit()
+        cust = con.execute("SELECT status FROM customers WHERE sip_user=?", (user,)).fetchone()
         active = (cust is None) or cust["status"] == "active"
-    if active and ami_message(user, frm, text):
+    if items: threading.Thread(target=mms_fetch, args=(tid, items), daemon=True).start()
+    shown = text + ("\n" if text else "") + ("[picture — open Texts to see it]" if items else "")
+    if active and ami_message(user, frm, shown or "(empty text)"):
         with _lock, db() as con: con.execute("UPDATE texts SET delivered=1 WHERE id=?", (tid,)); con.commit()
+
+def sms_status(payload):
+    """Telnyx 'message.sent' / 'message.finalized' → the sent text's status (sent / delivered / failed)."""
+    mid = str(payload.get("id") or "")
+    st = str(((payload.get("to") or [{}])[0] or {}).get("status") or "")
+    errs = payload.get("errors") or []
+    err = "; ".join(str(e.get("title") or e.get("detail") or e.get("code") or "") for e in errs if isinstance(e, dict))[:300]
+    new = {"delivered": "delivered", "sent": "sent", "delivery_unconfirmed": "sent", "queued": "sending", "sending": "sending",
+           "delivery_failed": "failed", "sending_failed": "failed"}.get(st)
+    if not mid or not new: return
+    with _lock, db() as con:
+        r = con.execute("SELECT * FROM texts WHERE tx_id=? AND direction='out'", (mid,)).fetchone()
+        if not r or (r["status"] == "delivered" and new != "failed"): return
+        con.execute("UPDATE texts SET status=?, err=? WHERE id=?", (new, err or r["err"], r["id"]))
+        if new == "failed" and any(str(e.get("code")) == "40300" for e in errs if isinstance(e, dict)):    # carrier: this person opted out
+            con.execute("INSERT OR REPLACE INTO sms_optout (did, peer, at) VALUES (?,?,?)", (r["did"], r["peer"], iso(now())))
+        con.commit()
+
+def sms_boxes(con, c):
+    """Inboxes this line may read and send from: [(number, inbox sip_user, label)]. Everyone: their own number.
+    The company owner also: the company number and the departments' direct numbers."""
+    out = []
+    if c["did"]: out.append((c["did"], c["sip_user"], "mine"))
+    co = co_of(con, c)
+    if co and co["owner_email"] == c["email"] and co["main_user"]:
+        m = con.execute("SELECT * FROM customers WHERE sip_user=?", (co["main_user"],)).fetchone()
+        if m and m["did"] and m["sip_user"] != c["sip_user"]: out.append((m["did"], m["sip_user"], "company"))
+        for d in con.execute("SELECT * FROM departments WHERE company_id=? AND did IS NOT NULL AND did<>''", (co["id"],)):
+            out.append((d["did"], co["main_user"], "dept:" + (d["name"] or "")))
+    return out
+
+def sms_why_not(con, c):
+    """'' if this line may send texts, else the reason (shown to the person)."""
+    co = co_of(con, c)
+    if not co: return "Sending texts is available on business lines."
+    if not co["sms_on"]: return "Sending texts isn't switched on for your company yet."
+    if c["status"] != "active" or co["status"] != "active": return "This line is paused."
+    return ""
+
+def sms_json(con, c):
+    why = sms_why_not(con, c)
+    return {"can_send": not why, "why": why, "from": [{"did": d, "box": b} for d, _, b in sms_boxes(con, c) if not why]}
+
+def sms_send(con, c, frm, to, body, media, by):
+    """Send a text (with pictures) from one of this line's numbers. Raises ApiError with a plain reason."""
+    why = sms_why_not(con, c)
+    if why: raise ApiError(403, why)
+    boxes = {d: u for d, u, _ in sms_boxes(con, c)}
+    frm = digits(frm) or (c["did"] or "")
+    if frm not in boxes: raise ApiError(403, "You can't send texts from that number.")
+    own = con.execute("SELECT phone_id FROM customers WHERE did=?", (frm,)).fetchone()
+    if own and is_alt(own["phone_id"]): raise ApiError(400, "This number can't send texts (it isn't a Telnyx number).")
+    to = parse_nanp(to)
+    if not to: raise ApiError(400, "Enter a 10-digit US mobile number.")
+    if con.execute("SELECT 1 FROM sms_optout WHERE did=? AND peer=?", (frm, to)).fetchone():
+        raise ApiError(409, "This person replied STOP. They need to text START to this number before you can text them again.")
+    L = C.get("sms_limits") or {}
+    if con.execute("SELECT COUNT(*) FROM texts WHERE did=? AND direction='out' AND received_at > ?", (frm, iso(now() - dt.timedelta(days=1)))).fetchone()[0] >= int(L.get("per_day", 300)):
+        raise ApiError(429, "Daily texting limit reached for this number. Try again tomorrow.")
+    if con.execute("SELECT COUNT(*) FROM texts WHERE did=? AND direction='out' AND received_at > ?", (frm, iso(now() - dt.timedelta(minutes=1)))).fetchone()[0] >= int(L.get("per_min", 20)):
+        raise ApiError(429, "Too many texts in a minute. Wait a moment and send again.")
+    body = (body or "").strip()[:1600]
+    files = []
+    for m in (media or [])[:5]:
+        ct = str(m.get("type") or "").lower()
+        if not (ct.startswith("image/") or ct == "application/pdf") or ct not in MMS_EXT: raise ApiError(400, "Pictures (JPG, PNG, GIF) or PDF only.")
+        try: raw = base64.b64decode(str(m.get("data") or ""), validate=True)
+        except Exception: raise ApiError(400, "That picture couldn't be read.")
+        if not raw or len(raw) > int(C.get("mms_max_bytes", 2000000)): raise ApiError(400, "That picture is too big (2 MB at most).")
+        files.append(mms_save(raw, ct, "o"))
+    if not body and not files: raise ApiError(400, "Type a message or add a picture.")
+    msg = {"from": "+" + frm, "to": "+" + to, "text": body}
+    if C["messaging_profile_id"]: msg["messaging_profile_id"] = C["messaging_profile_id"]
+    if files: msg["media_urls"] = [f"https://{C['sip_domain']}/api/mms/{f['f']}" for f in files]
+    cur = con.execute("INSERT INTO texts (sip_user, did, peer, body, media, media_json, received_at, delivered, tx_id, direction, status, seen, by_user) "
+                      "VALUES (?,?,?,?,?,?,?,1,?,'out','sending',1,?)",
+                      (boxes[frm], frm, to, body, len(files), json.dumps(files) if files else None, iso(now()), "pending-" + secrets.token_hex(8), by or c["sip_user"]))
+    tid = cur.lastrowid; con.commit()
+    try:
+        r = telnyx("POST", "/messages", msg)
+    except ApiError as e:
+        detail = e.msg
+        try: detail = json.loads(e.msg.split("telnyx: ", 1)[1])["errors"][0].get("detail") or detail
+        except Exception: pass
+        con.execute("UPDATE texts SET status='failed', err=? WHERE id=?", (str(detail)[:300], tid))
+        if "40300" in e.msg: con.execute("INSERT OR REPLACE INTO sms_optout (did, peer, at) VALUES (?,?,?)", (frm, to, iso(now())))   # carrier: opted out
+        con.commit()
+        raise ApiError(502, "The text was not sent: " + str(detail)[:200])
+    mid = str((r.get("data") or {}).get("id") or "")
+    con.execute("UPDATE texts SET status='sent', tx_id=? WHERE id=?", (mid or ("sent-" + secrets.token_hex(8)), tid)); con.commit()
+    return text_json(con.execute("SELECT * FROM texts WHERE id=?", (tid,)).fetchone())
+
+def text_json(r):
+    return {"id": r["id"], "dir": r["direction"] or "in", "did": r["did"] or "", "peer": r["peer"] or "", "body": r["body"] or "",
+            "at": r["received_at"], "status": r["status"] or "", "err": r["err"] or "", "by": r["by_user"] or "",
+            "media": json.loads(r["media_json"] or "[]"), "media_waiting": max(0, (r["media"] or 0) - len(json.loads(r["media_json"] or "[]")))}
+
+def sms_threads(con, c):
+    boxes = sms_boxes(con, c)
+    if not boxes: return []
+    label = {d: b for d, _, b in boxes}; users = sorted({u for _, u, _ in boxes}); dids = list(label)
+    rows = con.execute(f"SELECT did, peer, MAX(id) last_id, SUM(CASE WHEN COALESCE(direction,'in')='in' AND COALESCE(seen,0)=0 THEN 1 ELSE 0 END) unread "
+                       f"FROM texts WHERE sip_user IN ({','.join('?' * len(users))}) AND did IN ({','.join('?' * len(dids))}) "
+                       f"GROUP BY did, peer ORDER BY last_id DESC LIMIT 300", (*users, *dids)).fetchall()
+    out = []
+    for r in rows:
+        last = con.execute("SELECT * FROM texts WHERE id=?", (r["last_id"],)).fetchone()
+        out.append({"did": r["did"], "peer": r["peer"], "box": label.get(r["did"], ""), "unread": r["unread"] or 0, "last": text_json(last),
+                    "stopped": bool(con.execute("SELECT 1 FROM sms_optout WHERE did=? AND peer=?", (r["did"], r["peer"])).fetchone())})
+    return out
+
+def sms_thread(con, c, did, peer, before=0):
+    boxes = {d: u for d, u, _ in sms_boxes(con, c)}
+    did, peer = digits(did), digits(peer)
+    if did not in boxes: raise ApiError(403, "not your number")
+    q = "SELECT * FROM texts WHERE sip_user=? AND did=? AND peer=?" + (" AND id<?" if before else "") + " ORDER BY id DESC LIMIT 100"
+    rows = con.execute(q, (boxes[did], did, peer, *( [int(before)] if before else [] ))).fetchall()
+    return {"did": did, "peer": peer, "messages": [text_json(r) for r in reversed(rows)],
+            "stopped": bool(con.execute("SELECT 1 FROM sms_optout WHERE did=? AND peer=?", (did, peer)).fetchone())}
 
 # ---------------------------------------------------------------- alerts + daily security report
 _reg = {"bad": 0, "state": ""}
@@ -2516,6 +2692,10 @@ def api_route(method, path, q, body):
             if not co: raise ApiError(404, "no such company")
             cid = co["id"]; sub = p[2] if len(p) > 2 else ""
             if sub == "" and method == "GET": return company_json(con, co)
+            if sub == "sms" and method == "POST":          # admin: two-way texting on/off (turn on once the company's 10DLC campaign is approved)
+                on = 1 if body.get("on") else 0
+                con.execute("UPDATE companies SET sms_on=? WHERE id=?", (on, cid)); event(con, "admin", "sms_on" if on else "sms_off", f"company {cid}"); con.commit()
+                return company_json(con, company(con, cid))
             if sub == "departments" and len(p) == 5 and p[4] == "number" and p[3].isdigit() and method == "POST":   # admin: a department's direct number
                 dept_number(con, co, int(p[3]), str(body.get("number") or "")); con.commit()
                 return company_json(con, company(con, cid))
@@ -2725,6 +2905,11 @@ def api_route(method, path, q, body):
                 except OSError: pass
                 con.execute("DELETE FROM voicemails WHERE id=?", (v["id"],)); con.commit(); return {"ok": True}
             return {k: v[k] for k in v.keys() if k != "file"}
+        if len(p) == 2 and p[0] == "media" and method == "GET":    # a text's picture, for the website (signed-in person checked there)
+            if not MMS_NAME.fullmatch(p[1]) or not os.path.isfile(os.path.join(mms_dir(), p[1])): raise ApiError(404, "not found")
+            with open(os.path.join(mms_dir(), p[1]), "rb") as f: b = f.read()
+            ext = p[1].rsplit(".", 1)[-1]
+            return ("raw", b, next((k for k, v in MMS_EXT.items() if v == ext), "application/octet-stream"))
         if p == ["alerts"]:
             return {"events": [dict(r) for r in con.execute("SELECT * FROM events WHERE kind IN ('auto_suspend','blocked_out','blocked_in','unknown_in','text_unknown','e911_failed','release_failed','released','guard_trip','guard_set','low_balance','line_flood','heavy_use') ORDER BY id DESC LIMIT 200")]}
         if len(p) >= 2 and p[0] == "customers":
@@ -2734,11 +2919,23 @@ def api_route(method, path, q, body):
             if sub == "" and method == "GET":
                 d = cust_json(con, c)
                 d["recent_calls"] = [dict(r) for r in con.execute("SELECT direction, peer, started_at, billsec, minutes, result, q_mos, q_jitter, q_loss, q_rtt, q_dev FROM calls WHERE sip_user=? ORDER BY id DESC LIMIT 50", (u,))]
-                d["texts"] = [dict(r) for r in con.execute("SELECT id, peer, body, received_at FROM texts WHERE sip_user=? ORDER BY id DESC LIMIT 50", (u,))]
+                d["texts"] = [dict(r) for r in con.execute("SELECT id, peer, body, received_at FROM texts WHERE sip_user=? AND COALESCE(direction,'in')='in' ORDER BY id DESC LIMIT 50", (u,))]
+                d["sms"] = sms_json(con, c)
                 d["voicemails"] = [dict(r) for r in con.execute("SELECT id, caller, secs, created_at, heard FROM voicemails WHERE sip_user=? ORDER BY id DESC LIMIT 50", (u,))]
                 co = co_of(con, c)
                 if co: d["company"] = {"id": co["id"], "name": co["name"], "owner": co["owner_email"] == c["email"], "ext": c["ext"], "main_did": co_main_did(con, co)}
                 return d
+            if sub == "sms" and method == "GET": return sms_json(con, c)
+            if sub == "threads" and method == "GET": return dict(sms_json(con, c), threads=sms_threads(con, c))
+            if sub == "thread" and method == "GET": return sms_thread(con, c, q.get("did", ""), q.get("peer", ""), int(digits(q.get("before", "")) or 0))
+            if sub == "thread" and len(p) == 4 and p[3] == "read" and method == "POST":
+                boxes = {d: x for d, x, _ in sms_boxes(con, c)}; did = digits(str(body.get("did") or ""))
+                if did in boxes:
+                    con.execute("UPDATE texts SET seen=1 WHERE sip_user=? AND did=? AND peer=? AND COALESCE(seen,0)=0", (boxes[did], did, digits(str(body.get("peer") or ""))))
+                    con.commit()
+                return {"ok": True}
+            if sub == "texts" and method == "POST":
+                return sms_send(con, c, str(body.get("from") or ""), str(body.get("to") or ""), str(body.get("body") or ""), body.get("media") or [], str(body.get("by") or ""))
             if sub == "did2" and method == "POST":             # add a second number in another country (paid add-on, checked by the website)
                 cc = str(body.get("country") or "").upper()
                 if cc not in (C.get("intl") or {}): raise ApiError(400, "country not offered")
@@ -2956,11 +3153,21 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         d = (json.loads(raw or b"{}").get("data") or {})
                         if d.get("event_type") == "message.received": sms_in(d.get("payload") or {})
+                        elif d.get("event_type") in ("message.sent", "message.finalized"): sms_status(d.get("payload") or {})
                     except Exception as e: sys.stderr.write("sms in %r\n" % e)
                     res, code = {"ok": True}, 200
                 else: res, code = {"error": "not found"}, 404
                 b = json.dumps(res).encode()
                 self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+                return
+            if method == "GET" and self.path.startswith("/api/mms/"):        # pictures we send: Telnyx downloads them by their secret name
+                name = self.path.split("?")[0].rsplit("/", 1)[-1]; fp = os.path.join(mms_dir(), name)
+                if name.startswith("o_") and MMS_NAME.fullmatch(name) and os.path.isfile(fp):
+                    with open(fp, "rb") as f: b = f.read()
+                    ext = name.rsplit(".", 1)[-1]; ct = next((k for k, v in MMS_EXT.items() if v == ext), "application/octet-stream")
+                    self.send_response(200); self.send_header("Content-Type", ct)
+                else: b = b"not found"; self.send_response(404); self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(b))); self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(b)
                 return
             if method == "GET" and self.path.split("?")[0] == "/api/ping":   # outside watchdog (no secret needed)
                 res = ping(); code = 200 if res["ok"] else 503
