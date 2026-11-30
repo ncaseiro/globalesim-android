@@ -596,6 +596,7 @@ def dept_number(con, co, dept_id, number):
     if want == (d["did"] or ""): return
     st = None
     if want:
+        if want in watch_reserved(): raise ApiError(409, "that number is kept for the carrier test call")
         st = con.execute("SELECT * FROM stock WHERE number=? AND COALESCE(available_at,'')<=?", (want, iso(now()))).fetchone()
         if not st: raise ApiError(409, "that number is not ready in the pool")
     if d["did"]:
@@ -834,10 +835,21 @@ def carrier_of(phone_id): return "sinch" if is_sinch(phone_id) else ("voipms" if
 def sellable(phone_id):
     """May a customer get this pool number? Telnyx always; Sinch / VoIP.ms only when selling them is switched on."""
     return {"sinch": bool(C.get("sinch_sell")), "voipms": bool(C.get("voipms_sell"))}.get(carrier_of(phone_id), True)
+def watch_reserved():
+    """Pool numbers kept for the carrier-watch test call: never handed to a customer or a department."""
+    W = C.get("watch") or {}
+    out = set()
+    for k in ("telnyx_did", "sinch_did"):
+        d = digits(W.get(k) or "")
+        if len(d) == 10: d = "1" + d
+        if d: out.add(d)
+    return out
+
 def sell_sql():
-    """SQL filter (stock.phone_id) matching sellable()."""
+    """SQL filter (stock.phone_id) matching sellable(), minus the carrier-watch test numbers."""
+    res = "".join(f" AND number<>'{d}'" for d in sorted(watch_reserved()) if d.isdigit())
     return ("" if C.get("sinch_sell") else " AND COALESCE(phone_id,'') NOT LIKE 'sinch:%'") + \
-           ("" if C.get("voipms_sell") else " AND COALESCE(phone_id,'') NOT LIKE 'voipms:%'")
+           ("" if C.get("voipms_sell") else " AND COALESCE(phone_id,'') NOT LIKE 'voipms:%'") + res
 
 # ---- VoIP.ms (REST API: https://voip.ms/api/v1/rest.php; this server's IP must be allowed in the portal) ----
 _VOIPMS_SEEN = {}
@@ -1090,21 +1102,18 @@ def auto_adopt(say=print):
 def watch_targets(con):
     """(telnyx number, sinch number) to test, 11 digits each ('' when there is none)."""
     W = C["watch"]
+    # Only spare pool numbers (best: one set in watch.telnyx_did, which is then never sold). Never a customer's or a
+    # department's number: the test call ended as a missed call on real phones every 5 minutes. No spare number = no test.
     t = digits(W.get("telnyx_did") or "")
+    if len(t) == 10: t = "1" + t
     if not t:
-        # a spare pool number first: the test ends as "busy", and on a customer's number that sends it to their
-        # backup phone (it rang the owner's cell every 5 minutes). Customer numbers only when the pool is empty.
-        for q in ("SELECT number d, phone_id p FROM stock", "SELECT did d, phone_id p FROM departments WHERE did<>''",
-                  "SELECT did d, phone_id p FROM customers WHERE status='active' AND did<>'' AND COALESCE(backup_to,'')=''",
-                  "SELECT did d, phone_id p FROM customers WHERE status='active' AND did<>''"):
-            r = next((r for r in con.execute(q) if r["p"] and not is_alt(r["p"]) and len(digits(r["d"])) == 11), None)
-            if r: t = digits(r["d"]); break
+        r = next((r for r in con.execute("SELECT number d, phone_id p FROM stock ORDER BY number")
+                  if r["p"] and not is_alt(r["p"]) and len(digits(r["d"])) == 11), None)
+        if r: t = digits(r["d"])
     s_ = digits(W.get("sinch_did") or "")
     if not s_:
-        for q in ("SELECT number d, phone_id p FROM stock", "SELECT did d, phone_id p FROM departments WHERE did<>''",
-                  "SELECT did d, phone_id p FROM customers WHERE status='active' AND did<>''"):
-            r = next((r for r in con.execute(q) if is_sinch(r["p"])), None)
-            if r: s_ = digits(r["d"]); break
+        r = next((r for r in con.execute("SELECT number d, phone_id p FROM stock ORDER BY number") if is_sinch(r["p"])), None)
+        if r: s_ = digits(r["d"])
     if C.get("backup_ep") and C.get("backup_did"): s_ = digits(C["backup_did"])
     return t, s_
 
@@ -1297,7 +1306,7 @@ def get_number(con, want, area, taken):
     ac = digits(area)[:3] or (want[1:4] if want else "")
     ready = "SELECT * FROM stock WHERE number LIKE ? AND COALESCE(available_at,'')<=?" + sell_sql() + " ORDER BY bought_at LIMIT 1"
     st = con.execute("SELECT * FROM stock WHERE number=?", (want,)).fetchone() if want else None
-    if st and not sellable(st["phone_id"]): raise ApiError(409, "that number is not available — pick another")
+    if st and (not sellable(st["phone_id"]) or st["number"] in watch_reserved()): raise ApiError(409, "that number is not available — pick another")
     if not st and not want and ac:
         st = con.execute(ready, ("1" + ac + "%", iso(now()))).fetchone()
     if not st:
@@ -2429,7 +2438,7 @@ def api_route(method, path, q, body):
             ac, has = digits(q.get("area_code"))[:3], digits(q.get("contains"))
             mine = [r["number"] for r in con.execute("SELECT number, phone_id FROM stock WHERE COALESCE(available_at,'')<=? ORDER BY number", (iso(now()),))
                     if sellable(r["phone_id"]) and (not ac or r["number"][1:4] == ac) and (not has or has in r["number"][1:])]
-            mine = [n for n in mine if not con.execute("SELECT 1 FROM customers WHERE did=?", (n,)).fetchone()]
+            mine = [n for n in mine if n not in watch_reserved() and not con.execute("SELECT 1 FROM customers WHERE did=?", (n,)).fetchone()]
             try: r = telnyx_available(params)
             except ApiError:
                 if not mine and not (sinch_on() or voipms_on()): raise
@@ -2575,6 +2584,7 @@ def api_route(method, path, q, body):
         if len(p) == 4 and p[:2] == ["telnyx", "stock"] and p[3] == "release" and method == "POST":
             st = con.execute("SELECT * FROM stock WHERE number=?", (digits(p[2]),)).fetchone()
             if not st: raise ApiError(404, "not in stock")
+            if st["number"] in watch_reserved(): raise ApiError(409, "this number is kept for the carrier test call — change watch.telnyx_did first")
             if is_sinch(st["phone_id"]): sinch_release(st["phone_id"])
             elif is_voipms(st["phone_id"]): voipms_release(st["phone_id"])
             elif st["phone_id"]: telnyx("DELETE", f"/phone_numbers/{st['phone_id']}")
