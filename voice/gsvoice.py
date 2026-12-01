@@ -3092,6 +3092,11 @@ def api_route(method, path, q, body):
                 con.execute("UPDATE customers SET push_token=?, push_platform=?, push_at=? WHERE sip_user=?",
                             (tk, str(body.get("platform") or "ios")[:10], iso(now()), u))
                 con.commit(); return {"ok": True}
+            if sub == "signout" and method == "POST":        # admin: sign this line out on every phone and computer (new SIP password)
+                con.execute("UPDATE customers SET sip_pass=?, web_pass=NULL, web_exp=NULL, push_token=NULL WHERE sip_user=?",
+                            (secrets.token_urlsafe(18), u))
+                event(con, u, "signout_all", "new SIP password; app, desk phone and browser must sign in again"); con.commit(); write_pjsip(con)
+                return {"ok": True}
             if sub == "push" and method == "DELETE":
                 con.execute("UPDATE customers SET push_token=NULL WHERE sip_user=?", (u,)); con.commit(); return {"ok": True}
             if sub == "webcreds" and method == "GET":         # computer browser login (website checked the owner)
