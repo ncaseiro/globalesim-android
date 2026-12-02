@@ -40,9 +40,12 @@ DEFAULTS = {
     "piper_dir": "/opt/piper",
     # premium voices (Google Cloud Text-to-Speech, Chirp 3 HD). Empty = only the free voices above
     "google_tts_key": "",
-    # carrier watch: every 5 min a test call goes in to one number of each carrier (sent out through the OTHER carrier,
-    # never answered = free). Blank numbers = picked automatically. 2 misses in a row = outage alert.
-    "watch": {"enabled": True, "telnyx_did": "", "sinch_did": "", "fails_to_alert": 2},
+    # carrier watch: a test call to a spare Telnyx number (never answered = free). "loop": sent out through Telnyx itself
+    # (one carrier is enough); false = through the backup carrier (VoIP.ms / Sinch) and back. Runs every "every_min" minutes;
+    # after a failed test it re-tests every "retry_min" minutes. "fails_to_alert" misses in a row = outage alert.
+    # Blank numbers = picked automatically. "from_did" = caller ID for the loop test (blank: another of our Telnyx numbers).
+    "watch": {"enabled": True, "telnyx_did": "", "sinch_did": "", "fails_to_alert": 2, "every_min": 120, "retry_min": 5,
+              "loop": True, "from_did": ""},
     # Master shutoff for outgoing calls (all lines together). Tripping it pauses outgoing calls only and emails you.
     # Telnyx list prices (USD), used for cost estimates in the admin panel
     "rates": {"in": 0.0032, "out": 0.005, "number": 1.0, "e911": 1.5, "channel_tiers": [[10, 12.0], [40, 11.0], [200, 9.0], [1000000, 8.0]]},
@@ -1131,17 +1134,51 @@ def watch_send(name, via, to, frm):
 def carrier_status(con):
     return json.loads(setting(con, "carrier_status") or "{}")
 
-def watch_run():
-    """One round (cron every 5 min): test incoming calls on Telnyx and on Sinch; alert on outage / recovery."""
+def watch_from(con, t):
+    """Caller ID for the Telnyx loop test: watch.from_did, else another of our Telnyx numbers (pool first, then a department, then a line)."""
+    f = digits((C["watch"].get("from_did") or ""))
+    if len(f) == 10: f = "1" + f
+    if f: return f
+    for q in ("SELECT number d, phone_id p FROM stock ORDER BY number",
+              "SELECT did d, phone_id p FROM departments WHERE did<>'' ORDER BY id",
+              "SELECT did d, phone_id p FROM customers WHERE did<>'' AND status='active' ORDER BY id"):
+        try:
+            for r in con.execute(q):
+                d = digits(r["d"]); d = ("1" + d) if len(d) == 10 else d
+                if len(d) == 11 and d != t and not is_alt(r["p"]): return d
+        except sqlite3.Error: continue
+    return ""
+
+def watch_due(con, force=False):
+    """Time for a test round? Every watch.every_min minutes; every watch.retry_min minutes while a test is failing."""
+    if force: return True
     W = C["watch"]
-    if not W.get("enabled"): return {}
-    with _lock, db() as con: t, sn = watch_targets(con)
+    if not W.get("enabled"): return False
+    last = float(setting(con, "watch_last") or 0); gap = time.time() - last
+    cs = carrier_status(con)
+    failing = any((cs.get(k) or {}).get("fails", 0) > 0 for k in (("telnyx",) if W.get("loop", True) else cs.keys()))
+    return gap >= max(5, int(W.get("every_min", 120))) * 60 - 30 or (failing and gap >= max(1, int(W.get("retry_min", 5))) * 60 - 30)
+
+def watch_run(force=False):
+    """One round (cron every 5 min decides if it is due; "Test now" in the admin forces one): test incoming calls; alert on outage / recovery."""
+    import fcntl
+    W = C["watch"]
+    lockf = open(os.path.join(os.path.dirname(C["db"]), "watch.lock"), "w")
+    try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: return {"busy": True}                       # a round is already running
+    with _lock, db() as con:
+        if not watch_due(con, force): return {}
+        t, sn = watch_targets(con)
+        frm = watch_from(con, t) if W.get("loop", True) else ""
     plan = []
     bk = backup_name()
-    if t and sn and (C.get("backup_ep") or C.get("sinch_host")):
+    if W.get("loop", True):
+        if t and frm: plan = [("telnyx", "carrier", t, frm)]       # a Telnyx number called out through Telnyx: comes back in like any call
+    elif t and sn and (C.get("backup_ep") or C.get("sinch_host")):
         plan = [("telnyx", bk, t, sn), (bk, "carrier", sn, t)]      # Telnyx number called via the backup carrier, and the other way
     if not plan: return {}
     with _lock, db() as con:
+        set_setting(con, "watch_last", str(time.time()))
         for name, via, to, frm in plan:
             set_setting(con, "watch_probe_" + name, json.dumps({"to": to, "from": frm, "at": time.time()}))
         con.commit()
@@ -2554,7 +2591,15 @@ def api_route(method, path, q, body):
                     "now": iso(now())}
         if p == ["carriers", "status"] and method == "GET":
             t, sn = watch_targets(con)
-            return {"status": carrier_status(con), "targets": {"telnyx": t, backup_name(): sn}, "backup": backup_name(), "enabled": bool(C["watch"].get("enabled"))}
+            W = C["watch"]; loop = bool(W.get("loop", True))
+            return {"status": carrier_status(con), "targets": {"telnyx": t} if loop else {"telnyx": t, backup_name(): sn}, "backup": "" if loop else backup_name(),
+                    "enabled": bool(W.get("enabled")), "every_min": int(W.get("every_min", 120)), "loop": loop,
+                    "last": iso(dt.datetime.fromtimestamp(float(setting(con, "watch_last") or 0), dt.timezone.utc)) if setting(con, "watch_last") else ""}
+        if p == ["carriers", "test"] and method == "POST":           # admin "Test now": one forced round in the background (~40 s)
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "carrier-watch", "--force"], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            event(con, "admin", "carrier_test", "test call started"); con.commit()
+            return {"ok": True, "started": True}
         if p == ["carriers", "notify"] and method == "POST":         # admin: email the outage / restored notice to affected customers
             carrier = body.get("carrier") if body.get("carrier") in ("sinch", "voipms") else "telnyx"; kind = "restored" if body.get("kind") == "restored" else "outage"
             ppl = outage_customers(con, carrier)
@@ -3286,8 +3331,8 @@ if __name__ == "__main__":
         ns = [n.get("phoneNumber") for n in r.get("availableNumbers") or []]
         print(f"Numbers for sale in {ac}:", ", ".join(ns) or "none right now")
         print("Prices:", "; ".join(f"{n.get('phoneNumber')} setup {((n.get('setupPrice') or {}).get('amount'))} monthly {((n.get('monthlyPrice') or {}).get('amount'))}" for n in (r.get("availableNumbers") or [])[:2]))
-    elif sys.argv[1:2] == ["carrier-watch"]:   # carrier-watch — one round of the outage test (cron every 5 min)
-        print(json.dumps(watch_run()))
+    elif sys.argv[1:2] == ["carrier-watch"]:   # carrier-watch [--force] — the outage test (cron every 5 min; runs when due, or now with --force)
+        print(json.dumps(watch_run(force="--force" in sys.argv)))
     elif sys.argv[1:2] == ["auto-adopt"]:      # auto-adopt [--quiet] — new numbers from the Telnyx portal and the Sinch dashboard -> pool (cron)
         q = "--quiet" in sys.argv
         r = auto_adopt((lambda *a: None) if q else print)
