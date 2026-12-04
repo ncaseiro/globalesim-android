@@ -2135,7 +2135,7 @@ class Agi:
         self.cmd(f'SET VARIABLE {k} "{v}"')
 
 # ---------------------------------------------------------------- hold line: a busy person/department → the caller waits with music, then rings through
-HQ_DEFAULT = {"on": False, "every": 45, "offer": 120, "max": 900, "lang": "en", "ann": []}
+HQ_DEFAULT = {"on": False, "every": 45, "offer": 120, "max": 900, "lang": "en", "ann": [], "mvol": -2}   # mvol: music volume (0 normal, -2 a little lower … -4)
 def holdq_cfg(co):
     try: h = json.loads((co["holdq_json"] if "holdq_json" in co.keys() else None) or "{}")
     except ValueError: h = {}
@@ -2488,7 +2488,7 @@ def _agi_modes(a, mode, args):
                 holdq_audio(co, h)
                 intro = greet_file(co["id"], "hq-intro")
                 a.set("GS_HQ", "1"); a.set("GS_HQID", str(cur_.lastrowid)); a.set("GS_HQMSG", intro if os.path.exists(intro + ".wav") else "beep")
-                a.set("GS_MOH", f"co{co['id']}" if moh_files(co["id"]) else "default")
+                a.set("GS_MOH", f"co{co['id']}" if moh_files(co["id"]) else "default"); a.set("GS_HQMV", str(int(h.get("mvol", -2))))
                 a.set("GS_HQOFFERF", greet_file(co["id"], "hq-offer")); a.set("GS_HQCBF", greet_file(co["id"], "hq-cb"))
                 event(con, co["main_user"] or "", "hold", f"{tgt} waiting")
             elif sub_ in ("poll", "callback", "gone"):
@@ -3066,7 +3066,8 @@ def api_route(method, path, q, body):
                 old = holdq_cfg(co)
                 h = {"on": bool(body.get("on")), "every": max(20, min(300, int(body.get("every") or 45))), "offer": max(30, min(900, int(body.get("offer") or 120))),
                      "max": max(120, min(3600, int(body.get("max") or 900))), "lang": str(body.get("lang") or old.get("lang") or "en")[:5],
-                     "ann": [str(x).strip()[:400] for x in (body.get("ann") or []) if str(x).strip()][:5]}
+                     "ann": [str(x).strip()[:400] for x in (body.get("ann") or []) if str(x).strip()][:5],
+                     "mvol": int(body["mvol"]) if str(body.get("mvol", "")).lstrip("-").isdigit() and int(body["mvol"]) in (0, -2, -3, -4) else old.get("mvol", -2)}
                 con.execute("UPDATE companies SET holdq_json=? WHERE id=?", (json.dumps(h), cid)); con.commit()
                 holdq_audio(co, h, force=h["ann"] != old.get("ann") or h["lang"] != old.get("lang"))
                 return company_json(con, company(con, cid))
