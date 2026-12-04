@@ -150,6 +150,11 @@ def db():
         if col not in tc: con.execute(f"ALTER TABLE texts ADD COLUMN {col} {typ}")
     con.execute("CREATE INDEX IF NOT EXISTS texts_thread ON texts(sip_user, did, peer, id)")
     con.execute("CREATE TABLE IF NOT EXISTS sms_optout (did TEXT, peer TEXT, at TEXT, PRIMARY KEY (did, peer))")
+    # hold line: callers waiting for a busy person / department (first in, first out)
+    con.execute("CREATE TABLE IF NOT EXISTS hold_wait (id INTEGER PRIMARY KEY, co INTEGER, tgt TEXT, users TEXT, caller TEXT, callid INTEGER, "
+                "since REAL, state TEXT DEFAULT 'wait', ann_at REAL DEFAULT 0, ann_i INTEGER DEFAULT 0, offer_at REAL DEFAULT 0)")
+    if "holdq_json" not in {r[1] for r in con.execute("PRAGMA table_info(companies)")}: con.execute("ALTER TABLE companies ADD COLUMN holdq_json TEXT")
+    if "cell" not in {r[1] for r in con.execute("PRAGMA table_info(customers)")}: con.execute("ALTER TABLE customers ADD COLUMN cell TEXT")
     cc = {r[1] for r in con.execute("PRAGMA table_info(companies)")}
     for col, typ in (("sms_on", "INTEGER DEFAULT 0"), ("sms_status", "TEXT DEFAULT ''"), ("sms_info", "TEXT"), ("sms_ref", "TEXT")):
         if col not in cc: con.execute(f"ALTER TABLE companies ADD COLUMN {col} {typ}")
@@ -263,9 +268,9 @@ def ping():
     return _ping["r"]
 
 _pres = {"t": 0.0, "on": set(), "busy": set()}
-def presence():
+def presence(fresh=False):
     """Who is signed in (app, computer or desk phone) and who is on a call — cached a few seconds."""
-    if time.time() - _pres["t"] > 4:
+    if fresh or time.time() - _pres["t"] > 4:
         on = set(base_user(a) for a in re.findall(r"Contact:\s+([A-Za-z0-9_-]+)/sip:", ast_rx("pjsip show contacts")))
         busy = set(base_user(c) for c in re.findall(r"^PJSIP/([A-Za-z0-9_-]+)-[0-9a-f]{8}!", ast_rx("core show channels concise"), re.M))
         _pres.update(t=time.time(), on=on, busy=busy)
@@ -276,7 +281,8 @@ def team_json(con, co, me=None):
     for m in con.execute("SELECT * FROM customers WHERE company_id=? AND status='active' ORDER BY ext", (co["id"],)):
         u = m["sip_user"]
         st = "busy" if u in pr["busy"] else ("dnd" if m["dnd"] else ("available" if u in pr["on"] else "offline"))
-        out.append({"ext": m["ext"], "name": m["display_name"] or "", "state": st, "me": u == me, "desk": bool(m["desk_pass"])})
+        wt = con.execute("SELECT COUNT(*) FROM hold_wait WHERE co=? AND state='wait' AND tgt LIKE 'u:%' AND (','||users||',') LIKE ?", (co["id"], f"%,{u},%")).fetchone()[0]
+        out.append({"ext": m["ext"], "name": m["display_name"] or "", "state": st, "me": u == me, "desk": bool(m["desk_pass"]), "waiting": wt})
     return out
 
 def qos_parse(rtcp):
@@ -1636,6 +1642,7 @@ def notify_detached(kind, data):
 def member_json(con, m):
     d = {k: m[k] for k in ("sip_user", "email", "did", "ext", "display_name", "status", "note", "created_at", "plan")}
     d["desk_on"] = bool(m["desk_pass"]); d["desk_brand"] = m["desk_brand"] or ""
+    d["cell"] = (m["cell"] if "cell" in m.keys() else "") or ""
     d["vm_new"] = con.execute("SELECT COUNT(*) FROM voicemails WHERE sip_user=? AND heard=0", (m["sip_user"],)).fetchone()[0]
     ps = period_start(company(con, m["company_id"])["period_anchor"]).isoformat()
     d["used"] = con.execute("SELECT COALESCE(SUM(minutes),0) FROM calls WHERE sip_user=? AND started_at>=?", (m["sip_user"], ps)).fetchone()[0]
@@ -1655,6 +1662,7 @@ def company_json(con, co):
     d["sms_usage"] = sms_usage(con, co); d["sms_info"] = json.loads(co["sms_info"] or "null") if "sms_info" in co.keys() else None
     d["moh"] = [f[:-4] for f in moh_files(co["id"])]
     d["greeting_closed"] = os.path.exists(greet_file(co["id"], "closed") + ".wav")
+    d["holdq"] = holdq_cfg(co); d.pop("holdq_json", None)
     return d
 
 def next_ext(con, cid):
@@ -2126,6 +2134,70 @@ class Agi:
         if k == "GS_CID": self.cid = v
         self.cmd(f'SET VARIABLE {k} "{v}"')
 
+# ---------------------------------------------------------------- hold line: a busy person/department → the caller waits with music, then rings through
+HQ_DEFAULT = {"on": False, "every": 45, "offer": 120, "max": 900, "lang": "en", "ann": []}
+def holdq_cfg(co):
+    try: h = json.loads((co["holdq_json"] if "holdq_json" in co.keys() else None) or "{}")
+    except ValueError: h = {}
+    return dict(HQ_DEFAULT, **{k: v for k, v in h.items() if k in HQ_DEFAULT})
+
+HQ_TXT = {"en": ("Thank you for holding. The person you are calling is on another call. Please stay on the line and your call will be answered in the order it was received.",
+                 "To have us call you back, press 1. Or stay on the line.", "Thank you. We will call you back as soon as possible. Goodbye."),
+          "es": ("Gracias por esperar. La persona que llama está en otra llamada. Por favor no cuelgue; su llamada será atendida en el orden en que se recibió.",
+                 "Para que le devolvamos la llamada, oprima 1. O permanezca en la línea.", "Gracias. Le devolveremos la llamada lo antes posible. Adiós."),
+          "pt": ("Obrigado por aguardar. A pessoa que você está ligando está em outra chamada. Por favor, aguarde; sua chamada será atendida por ordem de chegada.",
+                 "Para que retornemos a sua ligação, tecle 1. Ou continue na linha.", "Obrigado. Retornaremos a sua ligação o mais rápido possível. Até logo.")}
+def holdq_audio(co, h, force=False):
+    """Make the hold-line prompts (intro, callback offer, goodbye) and the owner's announcements as audio files."""
+    lang = h.get("lang") if h.get("lang") in HQ_TXT else "en"
+    for kind, text in zip(("hq-intro", "hq-offer", "hq-cb"), HQ_TXT[lang]):
+        f = greet_file(co["id"], kind)
+        if force or not os.path.exists(f + ".wav"): tts(text, f, lang, co["voice"])
+    for i in range(5):
+        f = greet_file(co["id"], f"hq-ann{i}")
+        if i < len(h.get("ann") or []):
+            if force or not os.path.exists(f + ".wav"): tts(h["ann"][i], f, lang, co["voice"])
+        else:
+            try: os.remove(f + ".wav")
+            except OSError: pass
+
+def sys_text(con, co, to, body):
+    """A text from the company number (callback notices). Quietly skipped when texting isn't on for the company."""
+    try:
+        frm = co_main_did(con, co); to = parse_nanp(digits(to or ""))
+        if not (frm and to and co["sms_on"]) or con.execute("SELECT 1 FROM sms_optout WHERE did=? AND peer=?", (frm, to)).fetchone(): return False
+        msg = {"from": "+" + frm, "to": "+" + to, "text": body[:600]}
+        if C["messaging_profile_id"]: msg["messaging_profile_id"] = C["messaging_profile_id"]
+        r = telnyx("POST", "/messages", msg)
+        con.execute("INSERT INTO texts (sip_user, did, peer, body, media, received_at, delivered, tx_id, direction, status, seen, by_user) VALUES (?,?,?,?,0,?,1,?,'out','sent',1,'system')",
+                    (co["main_user"], frm, to, body[:600], iso(now()), str((r.get("data") or {}).get("id") or ("sys-" + secrets.token_hex(8)))))
+        return True
+    except Exception as e:
+        sys.stderr.write("sys_text %r\n" % e); return False
+
+def site_json(kind, data):
+    """Ask the website something (caller card) — {} when it can't answer within a few seconds."""
+    if not C["notify_url"]: return {}
+    try:
+        req = urllib.request.Request(C["notify_url"], data=json.dumps(dict(data, kind=kind)).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "X-GS-Token": C["notify_token"] or C["api_token"]})
+        j = json.loads(urllib.request.urlopen(req, timeout=5).read() or b"{}")
+        return j if isinstance(j, dict) else {}
+    except Exception as e:
+        sys.stderr.write("site_json %s %r\n" % (kind, e)); return {}
+
+def fmt_us_(n):
+    d = digits(n or "")
+    if len(d) == 11 and d[0] == "1": d = d[1:]
+    return f"({d[:3]}) {d[3:6]}-{d[6:]}" if len(d) == 10 else d
+
+def hq_users(con, co, tgt):
+    """The people a waiting call is for: 'd:<dept id>' → the department's members; 'u:a,b' → those lines."""
+    if tgt.startswith("d:"):
+        _, ms = dept_members(con, co, tgt[2:], free_first=False)
+        return [m["sip_user"] for m in ms]
+    return [u for u in tgt[2:].split(",") if u]
+
 def agi_main(args):
     a = Agi()
     mode = args[0] if args else ""
@@ -2389,6 +2461,89 @@ def _agi_modes(a, mode, args):
                 a.set("GS_SLOT", slot)
                 a.set("GS_OK", "1"); a.set("GS_LOT", f"co{co['id']}")
                 event(con, cust["sip_user"], "unpark", f"slot {slot}")
+        elif mode == "hq":                # hold line — hq start <dept id|""> <dial string> <callid> <caller> | hq poll <id> | hq callback <id> | hq gone <id>
+            sub_ = args[1] if len(args) > 1 else ""
+            a.set("GS_HQ", "0"); a.set("GS_HQGO", ""); a.set("GS_HQANN", ""); a.set("GS_HQOFFERNOW", ""); a.set("GS_HQVM", "")
+            con.execute("DELETE FROM hold_wait WHERE since < ?", (time.time() - 7200,))
+            if sub_ == "start":
+                dept, dstr = (args[2] if len(args) > 2 else "").lstrip("x"), (args[3] if len(args) > 3 else "")   # dept is passed as "x<id>" (never an empty argument)
+                callid = int(args[4]) if len(args) > 4 and (args[4] or "").isdigit() else 0
+                users = sorted({base_user(x.split("/", 1)[1]) for x in dstr.split("&") if x.startswith("PJSIP/") and "@" not in x})
+                if not users: return
+                first = con.execute("SELECT * FROM customers WHERE sip_user=?", (users[0],)).fetchone()
+                co = co_of(con, first) if first else None
+                if not co: return
+                h = holdq_cfg(co)
+                if not h["on"]: return
+                tgt = f"d:{int(dept)}" if (dept or "").isdigit() else "u:" + ",".join(users)
+                people = hq_users(con, co, tgt) or users
+                if tgt.startswith("u:") and len(people) == 1:                 # forwarding on busy is set → that wins
+                    pm = con.execute("SELECT fwd_mode FROM customers WHERE sip_user=?", (people[0],)).fetchone()
+                    if pm and (pm["fwd_mode"] or "") in ("busy", "busy_noanswer", "always"): return
+                busy = presence(fresh=True)["busy"]
+                waiting = con.execute("SELECT COUNT(*) FROM hold_wait WHERE co=? AND tgt=? AND state='wait'", (co["id"], tgt)).fetchone()[0]
+                if not (all(u in busy for u in people) or waiting): return       # someone is free and nobody is queued: ring as usual
+                cur_ = con.execute("INSERT INTO hold_wait (co, tgt, users, caller, callid, since, ann_at) VALUES (?,?,?,?,?,?,?)",
+                                   (co["id"], tgt, ",".join(people), digits(args[5]) if len(args) > 5 else "", callid, time.time(), time.time()))
+                holdq_audio(co, h)
+                intro = greet_file(co["id"], "hq-intro")
+                a.set("GS_HQ", "1"); a.set("GS_HQID", str(cur_.lastrowid)); a.set("GS_HQMSG", intro if os.path.exists(intro + ".wav") else "beep")
+                a.set("GS_MOH", f"co{co['id']}" if moh_files(co["id"]) else "default")
+                a.set("GS_HQOFFERF", greet_file(co["id"], "hq-offer")); a.set("GS_HQCBF", greet_file(co["id"], "hq-cb"))
+                event(con, co["main_user"] or "", "hold", f"{tgt} waiting")
+            elif sub_ in ("poll", "callback", "gone"):
+                hid = int(args[2]) if len(args) > 2 and (args[2] or "").isdigit() else 0
+                w = con.execute("SELECT * FROM hold_wait WHERE id=?", (hid,)).fetchone()
+                if not w: return
+                co = company(con, w["co"]); h = holdq_cfg(co) if co else HQ_DEFAULT
+                if sub_ == "gone":
+                    con.execute("DELETE FROM hold_wait WHERE id=?", (hid,)); return
+                if sub_ == "callback":
+                    con.execute("UPDATE hold_wait SET state='callback' WHERE id=?", (hid,))
+                    if w["callid"]: con.execute("UPDATE calls SET result='callback' WHERE id=?", (w["callid"],))
+                    con.commit()
+                    caller = w["caller"]; people = [u for u in (w["users"] or "").split(",") if u]
+                    card = site_json("caller_card", {"company_id": co["id"], "phone": caller}) if caller else {}
+                    who = (card.get("name") or "").strip() or fmt_us_(caller) or "A caller"
+                    extra = " · ".join(x for x in [("Truck " + card["truck"]) if card.get("truck") else "", card.get("carrier") or ""] if x)
+                    if w["tgt"].startswith("d:"):
+                        d_ = con.execute("SELECT name FROM departments WHERE id=?", (int(w["tgt"][2:]),)).fetchone(); for_ = (d_["name"] if d_ else "the department")
+                    else:
+                        m_ = con.execute("SELECT display_name, ext FROM customers WHERE sip_user=?", (people[0],)).fetchone() if people else None
+                        for_ = (m_["display_name"] or ("Ext " + (m_["ext"] or ""))) if m_ else "you"
+                    try:
+                        from zoneinfo import ZoneInfo
+                        when = now().astimezone(ZoneInfo((json.loads(co["hours_json"] or "{}").get("tz")) or "America/Chicago")).strftime("%-I:%M %p")
+                    except Exception: when = ""
+                    msg = f"Callback request for {for_}: {who}{(' (' + extra + ')') if extra else ''} called {(fmt_us_(caller) + ' ') if caller and who != fmt_us_(caller) else ''}at {when}, waited on hold and asked for a call back."
+                    for u in people:
+                        m_ = con.execute("SELECT cell FROM customers WHERE sip_user=?", (u,)).fetchone()
+                        if m_ and m_["cell"]: sys_text(con, co, m_["cell"], msg)
+                    if caller: sys_text(con, co, caller, f"{co['name']}: we got your callback request. We'll call you back as soon as possible.")
+                    emails = [r_["email"] for r_ in (con.execute("SELECT email FROM customers WHERE sip_user=?", (u,)).fetchone() for u in people) if r_ and r_["email"]]
+                    notify_site("callback", {"company_id": co["id"], "company": co["name"], "for": for_, "caller": caller, "who": who, "extra": extra, "emails": emails, "text": msg})
+                    event(con, co["main_user"] or "", "callback", f"{w['tgt']} {caller}")
+                    return
+                # poll
+                el = time.time() - (w["since"] or time.time())
+                if el >= h["max"]:                                            # waited too long: voicemail
+                    con.execute("DELETE FROM hold_wait WHERE id=?", (hid,)); a.set("GS_HQVM", "1"); return
+                people = hq_users(con, co, w["tgt"]) or [u for u in (w["users"] or "").split(",") if u]
+                pr = presence(fresh=True)
+                free = [u for u in people if u not in pr["busy"]]
+                if w["tgt"].startswith("d:"):                                  # a department: only the people who are signed in and not on DND
+                    free = [u for u in free if u in pr["on"] and not (con.execute("SELECT dnd FROM customers WHERE sip_user=?", (u,)).fetchone() or {"dnd": 0})["dnd"]] or ([] if any(u in pr["on"] for u in people) else free)
+                first_ = con.execute("SELECT id FROM hold_wait WHERE co=? AND tgt=? AND state='wait' ORDER BY id LIMIT 1", (w["co"], w["tgt"])).fetchone()
+                if free and first_ and first_["id"] == hid:
+                    con.execute("DELETE FROM hold_wait WHERE id=?", (hid,))
+                    ds = dials(con, free); a.set("GS_DIAL", ds); a.set("GS_DIALS", ds); a.set("GS_HQGO", "1"); return
+                t = time.time()
+                if el >= h["offer"] and t - (w["offer_at"] or 0) >= h["offer"] and os.path.exists(greet_file(co["id"], "hq-offer") + ".wav"):
+                    con.execute("UPDATE hold_wait SET offer_at=?, ann_at=? WHERE id=?", (t, t, hid)); a.set("GS_HQOFFERNOW", "1"); return
+                anns = [greet_file(co["id"], f"hq-ann{i}") for i in range(5) if os.path.exists(greet_file(co["id"], f"hq-ann{i}") + ".wav")]
+                if anns and t - (w["ann_at"] or 0) >= h["every"]:
+                    a.set("GS_HQANN", anns[(w["ann_i"] or 0) % len(anns)])
+                    con.execute("UPDATE hold_wait SET ann_at=?, ann_i=? WHERE id=?", (t, (w["ann_i"] or 0) + 1, hid))
         elif mode == "spy":               # spy <endpoint> <ext> — *55 + ext: the company OWNER listens silently to a team member's call (listen only)
             cust = con.execute("SELECT * FROM customers WHERE sip_user=? AND status='active'", (base_user(args[1]),)).fetchone() if len(args) > 1 else None
             co = co_of(con, cust) if cust else None
@@ -2875,6 +3030,10 @@ def api_route(method, path, q, body):
                 elif p[4] == "update":
                     if "name" in body: con.execute("UPDATE customers SET display_name=? WHERE sip_user=?", (str(body["name"])[:60], m["sip_user"]))
                     if "vm_on" in body: con.execute("UPDATE customers SET vm_on=? WHERE sip_user=?", (1 if body["vm_on"] else 0, m["sip_user"]))
+                    if "cell" in body:                     # personal cell for callback texts (hold line)
+                        cl = parse_nanp(digits(str(body["cell"] or ""))) if str(body["cell"] or "").strip() else ""
+                        if str(body["cell"] or "").strip() and not cl: raise ApiError(400, "Enter a 10-digit US cell number.")
+                        con.execute("UPDATE customers SET cell=? WHERE sip_user=?", (cl, m["sip_user"]))
                     if body.get("ext") and body["ext"] != m["ext"]:
                         if not re.fullmatch(r"[1-8]\d\d", str(body["ext"])) or con.execute("SELECT 1 FROM customers WHERE company_id=? AND ext=? AND status<>'canceled'", (cid, str(body["ext"]))).fetchone():
                             raise ApiError(409, "extension number taken or invalid (101-899)")
@@ -2902,6 +3061,14 @@ def api_route(method, path, q, body):
                 if ivr["enabled"]: save_greeting(con, co, "main", custom or default_greeting(co, ivr), body.get("lang", "en"))
                 con.execute("UPDATE companies SET greeting=? WHERE id=?", (custom[:1500], cid))   # empty = built from the menu each time
                 con.commit()
+                return company_json(con, company(con, cid))
+            if sub == "holdq" and method == "POST":        # hold line when busy: on/off, announcements, callback offer
+                old = holdq_cfg(co)
+                h = {"on": bool(body.get("on")), "every": max(20, min(300, int(body.get("every") or 45))), "offer": max(30, min(900, int(body.get("offer") or 120))),
+                     "max": max(120, min(3600, int(body.get("max") or 900))), "lang": str(body.get("lang") or old.get("lang") or "en")[:5],
+                     "ann": [str(x).strip()[:400] for x in (body.get("ann") or []) if str(x).strip()][:5]}
+                con.execute("UPDATE companies SET holdq_json=? WHERE id=?", (json.dumps(h), cid)); con.commit()
+                holdq_audio(co, h, force=h["ann"] != old.get("ann") or h["lang"] != old.get("lang"))
                 return company_json(con, company(con, cid))
             if sub == "hours" and method == "POST":
                 h = {"enabled": bool(body.get("enabled")), "tz": str(body.get("tz") or "America/Chicago")[:40], "days": {}}
@@ -2998,6 +3165,7 @@ def api_route(method, path, q, body):
                 for d in (dl := dept_list(con, cid)):
                     st = {t["ext"]: t["state"] for t in team}
                     d["free"] = sum(1 for e in d["exts"] if st.get(e) == "available"); d["busy"] = sum(1 for e in d["exts"] if st.get(e) == "busy")
+                    d["waiting"] = con.execute("SELECT COUNT(*) FROM hold_wait WHERE co=? AND state='wait' AND tgt=?", (cid, f"d:{d['id']}")).fetchone()[0]
                 outage = []
                 for cn, cs in _cs.items():                  # a carrier outage that touches this company's numbers → banner in Office
                     if (cs or {}).get("state") != "down": continue
