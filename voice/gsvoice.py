@@ -2389,6 +2389,19 @@ def _agi_modes(a, mode, args):
                 a.set("GS_SLOT", slot)
                 a.set("GS_OK", "1"); a.set("GS_LOT", f"co{co['id']}")
                 event(con, cust["sip_user"], "unpark", f"slot {slot}")
+        elif mode == "spy":               # spy <endpoint> <ext> — *55 + ext: the company OWNER listens silently to a team member's call (listen only)
+            cust = con.execute("SELECT * FROM customers WHERE sip_user=? AND status='active'", (base_user(args[1]),)).fetchone() if len(args) > 1 else None
+            co = co_of(con, cust) if cust else None
+            ext = digits(args[2]) if len(args) > 2 else ""
+            if co and co["owner_email"] == cust["email"] and ext:
+                t = con.execute("SELECT * FROM customers WHERE company_id=? AND ext=? AND status='active'", (co["id"], ext)).fetchone()
+                if t and t["sip_user"] != cust["sip_user"]:
+                    chans = ast_rx("core show channels concise")
+                    if chans and not any(l.startswith("PJSIP/" + t["sip_user"] + "-") for l in chans.splitlines()):
+                        a.set("GS_WHY", "idle")              # not on a call right now
+                    else:
+                        a.set("GS_OK", "1"); a.set("GS_SPY", t["sip_user"])
+                        event(con, cust["sip_user"], "listen", "ext " + ext)
         elif mode == "conf":              # conf ch <BLINDTRANSFER channel> | conf ep <endpoint> — *9: the user's own 3-way room
             v = re.sub(r"^PJSIP/", "", (args[2] if len(args) > 2 else "") or "")
             ep = v.rsplit("-", 1)[0] if args[1:2] == ["ch"] and "-" in v else v
