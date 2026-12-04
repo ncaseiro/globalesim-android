@@ -1815,9 +1815,10 @@ def sms_status(payload):
             con.execute("INSERT OR REPLACE INTO sms_optout (did, peer, at) VALUES (?,?,?)", (r["did"], r["peer"], iso(now())))
         con.commit()
 
-def sms_boxes(con, c):
+def sms_boxes(con, c, view=False):
     """Inboxes this line may read and send from: [(number, inbox sip_user, label)]. Everyone: their own number.
-    The company owner also: the company number and the departments' direct numbers."""
+    The company owner also: the company number and the departments' direct numbers.
+    view=True (reading only): the owner also sees each team member's own number ('team:Name') — never sends from it."""
     out = []
     if c["did"]: out.append((c["did"], c["sip_user"], "mine"))
     co = co_of(con, c)
@@ -1826,6 +1827,11 @@ def sms_boxes(con, c):
         if m and m["did"] and m["sip_user"] != c["sip_user"]: out.append((m["did"], m["sip_user"], "company"))
         for d in con.execute("SELECT * FROM departments WHERE company_id=? AND did IS NOT NULL AND did<>''", (co["id"],)):
             out.append((d["did"], co["main_user"], "dept:" + (d["name"] or "")))
+        if view:
+            seen = {x[0] for x in out}
+            for m in con.execute("SELECT * FROM customers WHERE company_id=? AND did IS NOT NULL AND did<>'' AND status<>'canceled' ORDER BY ext", (co["id"],)):
+                if m["did"] in seen or m["sip_user"] == c["sip_user"]: continue
+                out.append((m["did"], m["sip_user"], "team:" + (m["display_name"] or ("Ext " + (m["ext"] or "")) or m["email"])))
     return out
 
 def sms_usage(con, co):
@@ -1915,7 +1921,7 @@ def text_json(r):
             "media": json.loads(r["media_json"] or "[]"), "media_waiting": max(0, (r["media"] or 0) - len(json.loads(r["media_json"] or "[]")))}
 
 def sms_threads(con, c):
-    boxes = sms_boxes(con, c)
+    boxes = sms_boxes(con, c, view=True)
     if not boxes: return []
     label = {d: b for d, _, b in boxes}; users = sorted({u for _, u, _ in boxes}); dids = list(label)
     rows = con.execute(f"SELECT did, peer, MAX(id) last_id, SUM(CASE WHEN COALESCE(direction,'in')='in' AND COALESCE(seen,0)=0 THEN 1 ELSE 0 END) unread "
@@ -1924,12 +1930,13 @@ def sms_threads(con, c):
     out = []
     for r in rows:
         last = con.execute("SELECT * FROM texts WHERE id=?", (r["last_id"],)).fetchone()
-        out.append({"did": r["did"], "peer": r["peer"], "box": label.get(r["did"], ""), "unread": r["unread"] or 0, "last": text_json(last),
+        bx = label.get(r["did"], "")
+        out.append({"did": r["did"], "peer": r["peer"], "box": bx, "unread": 0 if bx.startswith("team:") else (r["unread"] or 0), "last": text_json(last),
                     "stopped": bool(con.execute("SELECT 1 FROM sms_optout WHERE did=? AND peer=?", (r["did"], r["peer"])).fetchone())})
     return out
 
 def sms_thread(con, c, did, peer, before=0):
-    boxes = {d: u for d, u, _ in sms_boxes(con, c)}
+    boxes = {d: u for d, u, _ in sms_boxes(con, c, view=True)}
     did, peer = digits(did), digits(peer)
     if did not in boxes: raise ApiError(403, "not your number")
     q = "SELECT * FROM texts WHERE sip_user=? AND did=? AND peer=?" + (" AND id<?" if before else "") + " ORDER BY id DESC LIMIT 100"
