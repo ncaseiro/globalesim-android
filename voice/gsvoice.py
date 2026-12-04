@@ -2280,6 +2280,23 @@ def _agi_modes(a, mode, args):
             a.set("GS_DEPT", ""); a.set("GS_DEPTNAME", "")
             def resolve(opt):
                 typ = (opt or {}).get("type"); tg = (opt or {}).get("target")
+                if typ == "number":                       # "press 2 for brokerage" → another phone number (ours or outside)
+                    num = parse_nanp(digits(str(tg[0] if isinstance(tg, list) else tg or "")))
+                    if not num: return "invalid", "", ""
+                    try: dd = con.execute("SELECT id FROM departments WHERE company_id=? AND did=?", (co["id"], num)).fetchone()
+                    except sqlite3.Error: dd = None
+                    if dd: return resolve({"type": "dept", "target": dd["id"]})            # one of our department numbers: ring it here
+                    own = con.execute("SELECT * FROM customers WHERE did=? AND status='active'", (num,)).fetchone()
+                    if own: return "dial", dials(con, [own["sip_user"]]), own["sip_user"]   # one of our lines: ring it directly
+                    main = con.execute("SELECT * FROM customers WHERE sip_user=?", (co["main_user"],)).fetchone()
+                    ok, reason, maxsec = check_outbound(con, main, num) if main else (False, "no main line", 0)
+                    if not ok:
+                        if main: event(con, main["sip_user"], "blocked_out", f"menu {num} {reason}")
+                        return "invalid", "", ""
+                    cur = con.execute("INSERT INTO calls (sip_user, direction, peer, started_at, billsec, result) VALUES (?,?,?,?,0,?)", (main["sip_user"], "out", num, iso(now()), "menu"))
+                    a.set("GS_NUM", num); a.set("GS_XCALL", str(cur.lastrowid)); a.set("GS_XMAX", str(max(60, int(maxsec))))
+                    a.set("GS_CID", "+" + (co_main_did(con, co) or main["did"] or ""))     # the carrier only accepts our own numbers as caller ID
+                    return "out", "", main["sip_user"]
                 if typ == "dept":                         # a department: everyone free in it rings at once
                     d, ms = dept_members(con, co, tg or 0)
                     if d and ms:
@@ -2846,8 +2863,12 @@ def api_route(method, path, q, body):
             if sub == "ivr" and method == "POST":
                 ivr = {"enabled": bool(body.get("enabled")), "options": {}, "timeout": body.get("timeout") or None}
                 for k, v in (body.get("options") or {}).items():
-                    if re.fullmatch(r"[0-9]", str(k)) and isinstance(v, dict) and v.get("type") in ("ext", "group", "vm", "repeat", "dept"):
-                        ivr["options"][str(k)] = {"label": str(v.get("label", ""))[:40], "type": v["type"], "target": v.get("target")}
+                    if re.fullmatch(r"[0-9]", str(k)) and isinstance(v, dict) and v.get("type") in ("ext", "group", "vm", "repeat", "dept", "number"):
+                        tg_ = v.get("target")
+                        if v["type"] == "number":
+                            tg_ = parse_nanp(digits(str(tg_[0] if isinstance(tg_, list) else tg_ or "")))
+                            if not tg_: raise ApiError(400, f"Option {k}: enter a 10-digit US phone number.")
+                        ivr["options"][str(k)] = {"label": str(v.get("label", ""))[:40], "type": v["type"], "target": tg_}
                 con.execute("UPDATE companies SET ivr_json=? WHERE id=?", (json.dumps(ivr), cid))
                 custom = (body.get("greeting_text") or "").strip()
                 if body.get("voice") is not None: con.execute("UPDATE companies SET voice=? WHERE id=?", (str(body["voice"])[:60], cid)); co = company(con, cid)
