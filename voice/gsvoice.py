@@ -28,6 +28,7 @@ DEFAULTS = {
     "sinch_sell": False,       # offer/buy Sinch numbers for customers (off: Sinch trunk is trial-only — keep it as backup only)
     "plans": {"num300": {"name": "GlobaleSIM Number 300", "minutes": 300}, "num1000": {"name": "GlobaleSIM Number 1000", "minutes": 1000},
               "biz_ext": {"name": "GlobaleSIM Business extension", "minutes": 1000},
+              "biz_num": {"name": "GlobaleSIM Business Number", "minutes": 300},
               # GlobaleSIM Mobile wireless plans (number + minutes; the data eSIM is handled by app.php)
               "wl3": {"name": "GlobaleSIM Mobile Basic", "minutes": 500}, "wl5": {"name": "GlobaleSIM Mobile Standard", "minutes": 1500},
               "wl15": {"name": "GlobaleSIM Mobile Plus", "minutes": 2000}},
@@ -2243,9 +2244,10 @@ def _agi_modes(a, mode, args):
                         if biz_closed(co):
                             mode = "closed"
                             g = greet_file(co["id"], "closed"); a.set("GS_GREET", g if os.path.exists(g + ".wav") else "")
-                        elif (json.loads(co["ivr_json"] or "{}")).get("enabled"):
+                        elif (ivj_ := json.loads(co["ivr_json"] or "{}")).get("enabled"):
                             mode = "ivr"
                             g = greet_file(co["id"], "main"); a.set("GS_GREET", g if os.path.exists(g + ".wav") else "beep")
+                            a.set("GS_IVRNOW", "" if ivj_.get("options") else "1")      # greeting only (Business Number): no waiting for a key, go straight on
                         a.set("GS_CO", str(co["id"]))
                     a.set("GS_MODE", mode)
             elif C["test_user"] and (not C["company_did"] or did == digits(C["company_did"]) or not did):
@@ -2785,7 +2787,7 @@ def api_route(method, path, q, body):
                 cur = con.execute("INSERT INTO companies (name, owner_email, period_anchor, created_at, sub_ref, ivr_json, hours_json, billing, comp) VALUES (?,?,?,?,?,?,?,?,?)",
                                   (name, email, now().date().isoformat(), iso(now()), ref or None, "{}", "{}", bm, 1 if bm == "free" else 0))
                 cid = cur.lastrowid
-                owner = new_member(con, cid, email, body.get("owner_name") or "Main", "101")
+                owner = new_member(con, cid, email, body.get("owner_name") or "Main", "101", body.get("owner_plan") if body.get("owner_plan") in C["plans"] else "biz_ext")
                 con.execute("UPDATE companies SET main_user=? WHERE id=?", (owner, cid))
                 for x in (body.get("extensions") or [])[:50]:
                     if "@" in (x.get("email") or ""): new_member(con, cid, x["email"], x.get("name"), next_ext(con, cid))
@@ -2861,7 +2863,12 @@ def api_route(method, path, q, body):
                 con.commit(); write_pjsip(con)
                 return company_json(con, company(con, cid))
             if sub == "ivr" and method == "POST":
-                ivr = {"enabled": bool(body.get("enabled")), "options": {}, "timeout": body.get("timeout") or None}
+                tmo_ = body.get("timeout") or None
+                if isinstance(tmo_, dict) and tmo_.get("type") == "number":
+                    n_ = parse_nanp(digits(str(tmo_.get("target") or "")))
+                    if not n_: raise ApiError(400, "Enter a 10-digit US phone number to forward to.")
+                    tmo_ = {"type": "number", "target": n_}
+                ivr = {"enabled": bool(body.get("enabled")), "options": {}, "timeout": tmo_}
                 for k, v in (body.get("options") or {}).items():
                     if re.fullmatch(r"[0-9]", str(k)) and isinstance(v, dict) and v.get("type") in ("ext", "group", "vm", "repeat", "dept", "number"):
                         tg_ = v.get("target")
