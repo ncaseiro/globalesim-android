@@ -2254,7 +2254,7 @@ def free_api(con, method, p, q, body):
         if not c:
             user = "f" + secrets.token_hex(5)
             con.execute("INSERT INTO customers (sip_user, sip_pass, email, plan, period_anchor, created_at, display_name, gsid) VALUES (?,?,?,?,?,?,?,?)",
-                        (user, secrets.token_urlsafe(18), email, "free", now().date().isoformat(), iso(now()), name or email.split("@")[0][:40], gsid_new(con)))
+                        (user, secrets.token_urlsafe(18), email, "free", now().date().isoformat(), iso(now()), name or re.sub(r"[._\d-]+", " ", email.split("@")[0]).strip().title()[:40] or "GlobaleSIM", gsid_new(con)))
             event(con, user, "created", "free"); con.commit(); write_pjsip(con)
             c = con.execute("SELECT * FROM customers WHERE sip_user=?", (user,)).fetchone()
         elif name and not c["display_name"]:
