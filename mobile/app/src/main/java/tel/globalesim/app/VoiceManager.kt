@@ -190,9 +190,26 @@ object VoiceManager {
     fun speaker(on: Boolean) = onMain {
         val c = core ?: return@onMain
         val call = c.currentCall ?: return@onMain
-        val want = if (on) AudioDevice.Type.Speaker else AudioDevice.Type.Earpiece
-        c.audioDevices.firstOrNull { it.type == want }?.let { call.outputAudioDevice = it }
+        val dev = if (on) c.audioDevices.firstOrNull { it.type == AudioDevice.Type.Speaker } else privateOut(c)
+        dev?.let { call.outputAudioDevice = it; inputFor(c, it)?.let { i -> call.inputAudioDevice = i } }
         emit(snapshot())
+    }
+
+    /** Where a call should sound when not on speaker: Bluetooth (car, earbuds) → wired headset → the phone's earpiece. */
+    private fun privateOut(c: Core): AudioDevice? {
+        val outs = c.audioDevices.filter { it.hasCapability(AudioDevice.Capabilities.CapabilityPlay) }
+        return outs.firstOrNull { it.type == AudioDevice.Type.Bluetooth }
+            ?: outs.firstOrNull { it.type == AudioDevice.Type.Headset || it.type == AudioDevice.Type.Headphones }
+            ?: outs.firstOrNull { it.type == AudioDevice.Type.Earpiece }
+    }
+    /** The matching microphone (Bluetooth / headset mic), so the other person hears you through the same device. */
+    private fun inputFor(c: Core, out: AudioDevice): AudioDevice? =
+        if (out.type == AudioDevice.Type.Bluetooth || out.type == AudioDevice.Type.Headset)
+            c.audioDevices.firstOrNull { it.type == out.type && it.hasCapability(AudioDevice.Capabilities.CapabilityRecord) }
+        else c.audioDevices.firstOrNull { it.type == AudioDevice.Type.Microphone }
+    private fun routePrivate(c: Core, call: Call) {
+        if (call.outputAudioDevice?.type == AudioDevice.Type.Speaker) return      // the person chose speaker: keep it
+        privateOut(c)?.let { if (call.outputAudioDevice?.id != it.id) { call.outputAudioDevice = it; inputFor(c, it)?.let { i -> call.inputAudioDevice = i } } }
     }
 
     /** Snapshot for the page: registration + current call. */
@@ -211,7 +228,8 @@ object VoiceManager {
                 .put("duration", call.duration)
                 .put("held", call.state == Call.State.Paused || call.state == Call.State.Pausing)
                 .put("muted", c?.isMicEnabled == false)
-                .put("speaker", call.outputAudioDevice?.type == AudioDevice.Type.Speaker))
+                .put("speaker", call.outputAudioDevice?.type == AudioDevice.Type.Speaker)
+                .put("bluetooth", call.outputAudioDevice?.type == AudioDevice.Type.Bluetooth))
             if (calls.size > 1 && pausedOne != null && pausedOne != call)
                 o.put("held_call", JSONObject().put("peer", pausedOne.remoteAddress.username ?: "").put("duration", pausedOne.duration))
         }
@@ -233,6 +251,9 @@ object VoiceManager {
         }
 
         /** Incoming text (receive-only line): notify, and tell the page to refresh its Messages list. */
+        override fun onAudioDevicesListUpdated(core: Core) {       // Bluetooth turned on / car connected during a call → move the call there
+            core.currentCall?.let { routePrivate(core, it); emit(snapshot()) }
+        }
         override fun onMessageReceived(core: Core, chatRoom: ChatRoom, message: ChatMessage) {
             val from = message.fromAddress.username ?: ""
             val text = message.utf8Text ?: ""
@@ -269,9 +290,7 @@ object VoiceManager {
                 }
                 else -> {}
             }
-            if (state == Call.State.StreamsRunning && core.currentCall?.outputAudioDevice == null) {
-                core.audioDevices.firstOrNull { it.type == AudioDevice.Type.Earpiece }?.let { call.outputAudioDevice = it }
-            }
+            if (state == Call.State.StreamsRunning || state == Call.State.Connected) routePrivate(core, call)   // Bluetooth first, never stuck on the earpiece
             val o = JSONObject(snapshot()).put("type", "call").put("event", state?.name ?: "").put("message", message)
             if (state == Call.State.End || state == Call.State.Error || state == Call.State.Released) {
                 o.put("ended", true).put("reason", call.reason?.name ?: "")
