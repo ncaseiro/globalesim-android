@@ -331,6 +331,7 @@ class MainActivity : Activity() {
         @JavascriptInterface fun voiceMute(on: Boolean) = VoiceManager.mute(on)
         @JavascriptInterface fun voiceSpeaker(on: Boolean) = VoiceManager.speaker(on)
         @JavascriptInterface fun voiceAudio(route: String) = VoiceManager.route(route)
+        @JavascriptInterface fun voiceAudioDebug(): String = VoiceManager.audioDebug()
 
         @JavascriptInterface
         fun openExternal(url: String) { val u = Uri.parse(url); if (isStore(u)) runOnUiThread { openOutside(u) } }

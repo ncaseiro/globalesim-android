@@ -233,6 +233,24 @@ object VoiceManager {
         else -> "Phone"
     }
 
+    /** Sound check (tap the line under the call timer): what Android and the call engine see. */
+    fun audioDebug(): String {
+        val a = am; val c = core
+        val o = JSONObject()
+        o.put("android", Build.VERSION.SDK_INT).put("model", Build.MANUFACTURER + " " + Build.MODEL)
+        o.put("bt_permission", Build.VERSION.SDK_INT < 31 || app.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == android.content.pm.PackageManager.PERMISSION_GRANTED)
+        o.put("mode", a?.mode ?: -1).put("btOn", btOn)
+        runCatching { if (a != null) o.put("sco_on", @Suppress("DEPRECATION") a.isBluetoothScoOn) }
+        if (a != null && Build.VERSION.SDK_INT >= 31) {
+            o.put("comm_now", a.communicationDevice?.let { "${it.type}:${it.productName}" } ?: "none")
+            o.put("comm_list", a.availableCommunicationDevices.joinToString(", ") { "${it.type}:${it.productName}" })
+        }
+        if (a != null) o.put("outputs", a.getDevices(AudioManager.GET_DEVICES_OUTPUTS).joinToString(", ") { "${it.type}:${it.productName}" })
+        o.put("engine_list", c?.audioDevices?.joinToString(", ") { "${it.type}:${it.deviceName}" } ?: "")
+        c?.currentCall?.let { o.put("engine_out", "${it.outputAudioDevice?.type}:${it.outputAudioDevice?.deviceName}").put("engine_in", "${it.inputAudioDevice?.type}:${it.inputAudioDevice?.deviceName}") }
+        return o.toString()
+    }
+
     /** The person picked where to hear the call: "bt" (earbuds / car), "speaker", or "phone" (earpiece / wired headset). */
     fun route(r: String) = onMain {
         val c = core ?: return@onMain
