@@ -165,6 +165,7 @@ def db():
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS customers_uname ON customers(uname) WHERE uname IS NOT NULL")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS customers_gsid ON customers(gsid) WHERE gsid IS NOT NULL")
     con.execute("CREATE TABLE IF NOT EXISTS free_contacts (owner TEXT, peer TEXT, name TEXT, added TEXT, blocked INTEGER DEFAULT 0, PRIMARY KEY (owner, peer))")
+    con.execute("CREATE TABLE IF NOT EXISTS free_reports (reporter TEXT, target TEXT, at TEXT, PRIMARY KEY (reporter, target))")
     con.execute("CREATE TABLE IF NOT EXISTS chat (id INTEGER PRIMARY KEY, frm TEXT, too TEXT, body TEXT, media TEXT, mtype TEXT, at TEXT, seen INTEGER DEFAULT 0)")
     con.execute("CREATE INDEX IF NOT EXISTS chat_pair ON chat(frm, too, id)")
     con.execute("CREATE INDEX IF NOT EXISTS chat_too ON chat(too, seen)")
@@ -2240,9 +2241,14 @@ def free_who(con, gsid):
 
 def free_json(con, c, secret=False):
     d = {"sip_user": c["sip_user"], "gsid": gsid_of(con, c), "username": c["uname"] or "", "name": c["display_name"] or "", "email": c["email"], "plan": c["plan"],
-         "status": c["status"], "sip_server": C["sip_domain"], "dial_prefix": FREE_DIAL}
+         "status": c["status"], "sip_server": C["sip_domain"], "dial_prefix": "", "banned": free_banned(con, c["gsid"])}
     if secret: d["sip_pass"] = c["sip_pass"]
     return d
+
+FREE_SPAM_REPORTS = 3   # this many different people report someone → no more free calls or messages for them
+
+def free_banned(con, gsid):
+    return bool(gsid) and con.execute("SELECT COUNT(*) FROM free_reports WHERE target=?", (gsid,)).fetchone()[0] >= FREE_SPAM_REPORTS
 
 def free_count(con, sql, args):
     return con.execute(sql, args).fetchone()[0]
@@ -2307,7 +2313,8 @@ def free_api(con, method, p, q, body):
             out.sort(key=lambda x: (x["last"] or {}).get("id", 0), reverse=True)
             con.commit()
             return {"me": free_json(con, me), "contacts": out, "unread": sum(x["unread"] for x in out)}
-        if sub == "contacts" and method == "POST":                 # add someone (from an invite link or their ID) — both see each other
+        if sub == "contacts" and len(p) == 3 and method == "POST":  # add someone (from an invite link or their ID) — both see each other
+            if free_banned(con, mid): raise ApiError(403, "Free service is off for this account because of spam reports.")
             other = free_who(con, body.get("gsid"))
             if not other or other["gsid"] == mid: raise ApiError(404, "No one has that GlobaleSIM ID or username.")
             if free_count(con, "SELECT COUNT(*) FROM free_contacts WHERE owner=? AND added>=?", (mid, iso(now() - dt.timedelta(days=1)))) >= L.get("contacts_per_day", 40):
@@ -2325,6 +2332,15 @@ def free_api(con, method, p, q, body):
             if act == "rename": con.execute("UPDATE free_contacts SET name=? WHERE owner=? AND peer=?", (str(body.get("name") or "").strip()[:40] or None, mid, peer))
             elif act == "delete": con.execute("DELETE FROM free_contacts WHERE owner=? AND peer=?", (mid, peer))
             elif act in ("block", "unblock"): con.execute("UPDATE free_contacts SET blocked=? WHERE owner=? AND peer=?", (1 if act == "block" else 0, mid, peer))
+            elif act == "report":                                  # spam: block them for me, and count the report (one per person)
+                if peer == mid: raise ApiError(400, "bad request")
+                con.execute("INSERT OR IGNORE INTO free_contacts (owner, peer, name, added) VALUES (?,?,?,?)", (mid, peer, None, iso(now())))
+                con.execute("UPDATE free_contacts SET blocked=1 WHERE owner=? AND peer=?", (mid, peer))
+                con.execute("INSERT OR IGNORE INTO free_reports (reporter, target, at) VALUES (?,?,?)", (mid, peer, iso(now())))
+                event(con, me["sip_user"], "free_report", peer)
+                if free_banned(con, peer):
+                    t = con.execute("SELECT sip_user FROM customers WHERE gsid=?", (peer,)).fetchone()
+                    if t: event(con, t["sip_user"], "free_banned", f"{FREE_SPAM_REPORTS}+ spam reports")
             else: raise ApiError(404, "unknown action")
             con.commit(); return {"ok": True}
         if sub == "chat" and len(p) == 4 and method == "GET":       # one conversation (newest 60, or after/before an id)
@@ -2337,6 +2353,7 @@ def free_api(con, method, p, q, body):
                                   "at": r["at"], "seen": bool(r["seen"])} for r in reversed(rows)]}
         if sub == "chat" and len(p) == 4 and method == "POST":      # send: text and/or one picture (base64)
             peer = digits(p[3]); other = free_who(con, peer)
+            if free_banned(con, mid): raise ApiError(403, "Free service is off for this account because of spam reports.")
             if not other or not con.execute("SELECT 1 FROM free_contacts WHERE owner=? AND peer=?", (mid, peer)).fetchone(): raise ApiError(404, "Add this person first.")
             if con.execute("SELECT 1 FROM free_contacts WHERE owner=? AND peer=? AND blocked=1", (peer, mid)).fetchone(): raise ApiError(403, "This person isn't taking messages.")
             if free_count(con, "SELECT COUNT(*) FROM chat WHERE frm=? AND at>=?", (mid, iso(now() - dt.timedelta(days=1)))) >= L.get("msgs_per_day", 400):
@@ -2717,13 +2734,17 @@ def _agi_modes(a, mode, args):
             me = con.execute("SELECT * FROM customers WHERE sip_user=? AND status='active'", (base_user(args[1]),)).fetchone() if len(args) > 1 else None
             other = free_who(con, args[2] if len(args) > 2 else "")
             if me and other and other["sip_user"] != me["sip_user"]:
-                mid = gsid_of(con, me)
-                ok = con.execute("SELECT 1 FROM free_contacts WHERE owner=? AND peer=? AND blocked=0", (other["gsid"], mid)).fetchone()
+                mid = gsid_of(con, me); og = gsid_of(con, other)
+                # anyone can call an ID from the keypad; people can block or report spam (3 reports = no more free calls)
+                blocked = con.execute("SELECT 1 FROM free_contacts WHERE owner=? AND peer=? AND blocked=1", (og, mid)).fetchone()
                 n = con.execute("SELECT COUNT(*) FROM events WHERE sip_user=? AND kind='free_call' AND ts>=?", (me["sip_user"], iso(now() - dt.timedelta(hours=1)))).fetchone()[0]
-                if ok and n < (C.get("free_limits") or {}).get("calls_per_hour", 30):
+                lim = (C.get("free_limits") or {}).get("calls_per_hour", 30) if me["plan"] == "free" else 300
+                if not blocked and not free_banned(con, mid) and n < lim:
                     a.set("GS_OK", "1"); a.set("GS_DIALS", dials(con, [other["sip_user"]]))
-                    a.set("GS_CNAME", re.sub(r'[^\w .\'-]', "", me["display_name"] or "GlobaleSIM")[:30]); a.set("GS_CNUM", FREE_DIAL + mid)
-                    event(con, me["sip_user"], "free_call", other["gsid"])
+                    a.set("GS_CNAME", re.sub(r'[^\w .\'-]', "", me["display_name"] or "GlobaleSIM")[:30]); a.set("GS_CNUM", mid)
+                    for o_, p_ in ((mid, og), (og, mid)):          # both show up in each other's Free contacts
+                        con.execute("INSERT OR IGNORE INTO free_contacts (owner, peer, name, added) VALUES (?,?,?,?)", (o_, p_, None, iso(now())))
+                    event(con, me["sip_user"], "free_call", og)
         elif mode == "spy":               # spy <endpoint> <ext> — *55 + ext: the company OWNER listens silently to a team member's call (listen only)
             cust = con.execute("SELECT * FROM customers WHERE sip_user=? AND status='active'", (base_user(args[1]),)).fetchone() if len(args) > 1 else None
             co = co_of(con, cust) if cust else None

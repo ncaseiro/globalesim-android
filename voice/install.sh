@@ -822,8 +822,10 @@ exten => 933,1,AGI(gs-agi.py,e933,\${CHANNEL(endpoint)})
  same => n,Hangup()
  same => n(viasinch),Dial(PJSIP/933@sinch,60)
  same => n,Hangup()
-; GlobaleSIM Free: app-to-app call by GlobaleSIM ID — 77 + 7 digits. No carrier, no minutes; only people who added each other
-exten => _77XXXXXXX,1,AGI(gs-agi.py,free,\${CHANNEL(endpoint)},\${EXTEN:2})
+; GlobaleSIM ID call: type the 7-digit ID on the keypad (or 77 + ID). App to app — no carrier, no minutes.
+; Blocked callers and accounts with 3+ spam reports are refused.
+exten => _77XXXXXXX,1,Goto(from-customer,\${EXTEN:2},1)
+exten => _XXXXXXX,1,AGI(gs-agi.py,free,\${CHANNEL(endpoint)},\${EXTEN})
  same => n,GotoIf(\$["\${GS_OK}" = "1"]?ok)
  same => n,Playback(ss-noservice)
  same => n,Hangup()
