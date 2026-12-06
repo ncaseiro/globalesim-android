@@ -1,5 +1,7 @@
 import UIKit
 import WebKit
+import AVFoundation
+import AVKit
 import Network
 
 /// GlobaleSIM Mobile home for iPhone.
@@ -174,6 +176,8 @@ final class MobileViewController: UIViewController, WKNavigationDelegate, WKUIDe
             installToPhone: ac => post('installToPhone', ac),
             openDataSettings: () => post('dataSettings', ''),
             openExternal: u => post('openExternal', u),
+            audioSpeaker: on => post('speaker', on ? '1' : '0'),
+            audioPicker: () => post('audioPicker', ''),
           };
         })();
         """
@@ -190,10 +194,21 @@ final class MobileViewController: UIViewController, WKNavigationDelegate, WKUIDe
             installToPhone(arg)
         case "dataSettings":
             dataSettings()
+        case "speaker":                   // call on the loudspeaker, or back to the earpiece / AirPods
+            let ses = AVAudioSession.sharedInstance()
+            if arg == "1" { try? ses.overrideOutputAudioPort(.speaker) } else { try? ses.overrideOutputAudioPort(.none) }
+        case "audioPicker":               // Apple's own list: iPhone / Speaker / AirPods / car
+            showAudioPicker()
         case "openExternal":
             if let u = URL(string: arg), u.scheme == "https" { UIApplication.shared.open(u) }
         default: break
         }
+    }
+
+    private let routePicker = AVRoutePickerView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+    private func showAudioPicker() {
+        if routePicker.superview == nil { routePicker.alpha = 0.02; view.addSubview(routePicker) }
+        (routePicker.subviews.first { $0 is UIButton } as? UIButton)?.sendActions(for: .touchUpInside)
     }
 
     private func installToPhone(_ ac: String) {
