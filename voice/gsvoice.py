@@ -161,6 +161,8 @@ def db():
     if "cell" not in {r[1] for r in con.execute("PRAGMA table_info(customers)")}: con.execute("ALTER TABLE customers ADD COLUMN cell TEXT")
     # GlobaleSIM Free: a GlobaleSIM ID per account, contacts and app-to-app chat
     if "gsid" not in {r[1] for r in con.execute("PRAGMA table_info(customers)")}: con.execute("ALTER TABLE customers ADD COLUMN gsid TEXT")
+    if "uname" not in {r[1] for r in con.execute("PRAGMA table_info(customers)")}: con.execute("ALTER TABLE customers ADD COLUMN uname TEXT")
+    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS customers_uname ON customers(uname) WHERE uname IS NOT NULL")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS customers_gsid ON customers(gsid) WHERE gsid IS NOT NULL")
     con.execute("CREATE TABLE IF NOT EXISTS free_contacts (owner TEXT, peer TEXT, name TEXT, added TEXT, blocked INTEGER DEFAULT 0, PRIMARY KEY (owner, peer))")
     con.execute("CREATE TABLE IF NOT EXISTS chat (id INTEGER PRIMARY KEY, frm TEXT, too TEXT, body TEXT, media TEXT, mtype TEXT, at TEXT, seen INTEGER DEFAULT 0)")
@@ -2221,12 +2223,23 @@ def gsid_of(con, c):
     if c["gsid"]: return c["gsid"]
     g = gsid_new(con); con.execute("UPDATE customers SET gsid=? WHERE sip_user=?", (g, c["sip_user"])); return g
 
+# free usernames: 5-20 letters/numbers/dot/underscore, starting with a letter (short 3-4 letter names are kept for later, as premium)
+UNAME = re.compile(r"[a-z][a-z0-9._]{4,19}")
+UNAME_RESERVED = {"globalesim", "support", "soporte", "admin", "administrator", "official", "oficial", "help", "ayuda", "billing", "security",
+                  "nelson", "acedoran", "telnyx", "paypal", "whatsapp", "facebook", "instagram", "apple", "google", "police", "policia"}
+def uname_norm(x): return str(x or "").strip().lower().lstrip("@")
+
 def free_who(con, gsid):
-    g = digits(gsid or "")
+    """Someone by GlobaleSIM ID (7 digits) or @username."""
+    raw = str(gsid or "").strip()
+    if raw.startswith("@") or re.search(r"[a-zA-Z]", raw):
+        u = uname_norm(raw)
+        return con.execute("SELECT * FROM customers WHERE uname=? AND status='active'", (u,)).fetchone() if UNAME.fullmatch(u) else None
+    g = digits(raw)
     return con.execute("SELECT * FROM customers WHERE gsid=? AND status='active'", (g,)).fetchone() if len(g) == 7 else None
 
 def free_json(con, c, secret=False):
-    d = {"sip_user": c["sip_user"], "gsid": gsid_of(con, c), "name": c["display_name"] or "", "email": c["email"], "plan": c["plan"],
+    d = {"sip_user": c["sip_user"], "gsid": gsid_of(con, c), "username": c["uname"] or "", "name": c["display_name"] or "", "email": c["email"], "plan": c["plan"],
          "status": c["status"], "sip_server": C["sip_domain"], "dial_prefix": FREE_DIAL}
     if secret: d["sip_pass"] = c["sip_pass"]
     return d
@@ -2270,16 +2283,25 @@ def free_api(con, method, p, q, body):
         me = con.execute("SELECT * FROM customers WHERE sip_user=? AND status<>'canceled'", (p[1],)).fetchone()
         if not me: raise ApiError(404, "no such account")
         mid = gsid_of(con, me); sub = p[2]
+        if sub == "username" and method == "POST":              # pick / change the free username (or clear it with "")
+            u = uname_norm(body.get("username"))
+            if not u:
+                con.execute("UPDATE customers SET uname=NULL WHERE sip_user=?", (me["sip_user"],)); con.commit(); return {"ok": True, "username": ""}
+            if not UNAME.fullmatch(u): raise ApiError(400, "Use 5 to 20 letters, numbers, dots or _ , starting with a letter.")
+            if u in UNAME_RESERVED or any(w in u for w in ("globalesim", "admin", "support", "soporte")): raise ApiError(409, "That username isn't available.")
+            if con.execute("SELECT 1 FROM customers WHERE uname=? AND sip_user<>?", (u, me["sip_user"])).fetchone(): raise ApiError(409, "That username is taken. Try another.")
+            con.execute("UPDATE customers SET uname=? WHERE sip_user=?", (u, me["sip_user"])); event(con, me["sip_user"], "free_uname", u); con.commit()
+            return {"ok": True, "username": u}
         if sub == "name" and method == "POST":
             nm = str(body.get("name") or "").strip()[:40]
             if not nm: raise ApiError(400, "name required")
             con.execute("UPDATE customers SET display_name=? WHERE sip_user=?", (nm, me["sip_user"])); con.commit(); return {"ok": True}
         if sub == "contacts" and method == "GET":
             out = []
-            for r in con.execute("SELECT fc.peer, fc.name, fc.blocked, c.display_name, c.status FROM free_contacts fc LEFT JOIN customers c ON c.gsid=fc.peer WHERE fc.owner=? ORDER BY fc.added DESC", (mid,)):
+            for r in con.execute("SELECT fc.peer, fc.name, fc.blocked, c.display_name, c.status, c.uname FROM free_contacts fc LEFT JOIN customers c ON c.gsid=fc.peer WHERE fc.owner=? ORDER BY fc.added DESC", (mid,)):
                 last = con.execute("SELECT * FROM chat WHERE (frm=? AND too=?) OR (frm=? AND too=?) ORDER BY id DESC LIMIT 1", (mid, r["peer"], r["peer"], mid)).fetchone()
                 unread = free_count(con, "SELECT COUNT(*) FROM chat WHERE frm=? AND too=? AND seen=0", (r["peer"], mid))
-                out.append({"gsid": r["peer"], "name": r["name"] or r["display_name"] or r["peer"], "their_name": r["display_name"] or "", "blocked": bool(r["blocked"]),
+                out.append({"gsid": r["peer"], "username": r["uname"] or "", "name": r["name"] or r["display_name"] or r["peer"], "their_name": r["display_name"] or "", "blocked": bool(r["blocked"]),
                             "active": r["status"] == "active", "unread": unread,
                             "last": ({"id": last["id"], "mine": last["frm"] == mid, "body": last["body"] or "", "media": bool(last["media"]), "at": last["at"]} if last else None)})
             out.sort(key=lambda x: (x["last"] or {}).get("id", 0), reverse=True)
@@ -2287,7 +2309,7 @@ def free_api(con, method, p, q, body):
             return {"me": free_json(con, me), "contacts": out, "unread": sum(x["unread"] for x in out)}
         if sub == "contacts" and method == "POST":                 # add someone (from an invite link or their ID) — both see each other
             other = free_who(con, body.get("gsid"))
-            if not other or other["gsid"] == mid: raise ApiError(404, "No one has that GlobaleSIM ID.")
+            if not other or other["gsid"] == mid: raise ApiError(404, "No one has that GlobaleSIM ID or username.")
             if free_count(con, "SELECT COUNT(*) FROM free_contacts WHERE owner=? AND added>=?", (mid, iso(now() - dt.timedelta(days=1)))) >= L.get("contacts_per_day", 40):
                 raise ApiError(429, "Too many new contacts today. Try again tomorrow.")
             if con.execute("SELECT 1 FROM free_contacts WHERE owner=? AND peer=? AND blocked=1", (other["gsid"], mid)).fetchone():
