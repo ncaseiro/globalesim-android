@@ -1,6 +1,9 @@
 package tel.globalesim.app
 
 import android.content.Context
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import org.json.JSONObject
@@ -190,9 +193,44 @@ object VoiceManager {
     fun speaker(on: Boolean) = onMain {
         val c = core ?: return@onMain
         val call = c.currentCall ?: return@onMain
-        val dev = if (on) c.audioDevices.firstOrNull { it.type == AudioDevice.Type.Speaker } else privateOut(c)
-        dev?.let { call.outputAudioDevice = it; inputFor(c, it)?.let { i -> call.inputAudioDevice = i } }
+        if (on) {
+            if (btOn) androidBt(false)
+            c.audioDevices.firstOrNull { it.type == AudioDevice.Type.Speaker }?.let { call.outputAudioDevice = it; inputFor(c, it)?.let { i -> call.inputAudioDevice = i } }
+        } else routePrivate(c, call, force = true)
         emit(snapshot())
+    }
+
+    // ---- Bluetooth through Android itself (what the phone's own dialer does). Linphone often does not see earbuds on Android 12+. ----
+    private val am: AudioManager? get() = runCatching { app.getSystemService(AudioManager::class.java) }.getOrNull()
+    private var btOn = false
+    private fun btDevice(): AudioDeviceInfo? {
+        val a = am ?: return null
+        return if (Build.VERSION.SDK_INT >= 31) a.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+        else a.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+    }
+    fun btAvailable(): Boolean = btDevice() != null || core?.audioDevices?.any { it.type == AudioDevice.Type.Bluetooth } == true
+    /** Send the call's sound + microphone to the Bluetooth earbuds / car (true), or take it back (false). */
+    private fun androidBt(on: Boolean): Boolean {
+        val a = am ?: return false
+        return runCatching {
+            if (on) {
+                val d = btDevice() ?: return@runCatching false
+                a.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= 31) a.setCommunicationDevice(d)
+                else { @Suppress("DEPRECATION") a.startBluetoothSco(); @Suppress("DEPRECATION") run { a.isBluetoothScoOn = true } }
+                btOn = true; true
+            } else {
+                if (Build.VERSION.SDK_INT >= 31) a.clearCommunicationDevice()
+                else { @Suppress("DEPRECATION") run { a.isBluetoothScoOn = false }; @Suppress("DEPRECATION") a.stopBluetoothSco() }
+                btOn = false; true
+            }
+        }.getOrDefault(false)
+    }
+    private fun audioName(c: Core?, call: Call): String = when {
+        btOn || call.outputAudioDevice?.type == AudioDevice.Type.Bluetooth -> "Bluetooth" + (btDevice()?.productName?.toString()?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: "")
+        call.outputAudioDevice?.type == AudioDevice.Type.Speaker -> "Speaker"
+        call.outputAudioDevice?.type == AudioDevice.Type.Headset || call.outputAudioDevice?.type == AudioDevice.Type.Headphones -> "Headset"
+        else -> "Phone"
     }
 
     /** The person picked where to hear the call: "bt" (earbuds / car), "speaker", or "phone" (earpiece / wired headset). */
@@ -200,6 +238,11 @@ object VoiceManager {
         val c = core ?: return@onMain
         val call = c.currentCall ?: return@onMain
         val outs = c.audioDevices.filter { it.hasCapability(AudioDevice.Capabilities.CapabilityPlay) }
+        if (r == "bt" && btDevice() != null) {
+            outs.firstOrNull { it.type == AudioDevice.Type.Bluetooth }?.let { call.outputAudioDevice = it }
+            androidBt(true); emit(snapshot()); return@onMain
+        }
+        if (btOn) androidBt(false)
         val dev = when (r) {
             "bt" -> outs.firstOrNull { it.type == AudioDevice.Type.Bluetooth }
             "speaker" -> outs.firstOrNull { it.type == AudioDevice.Type.Speaker }
@@ -227,8 +270,13 @@ object VoiceManager {
         if (out.type == AudioDevice.Type.Bluetooth || out.type == AudioDevice.Type.Headset)
             c.audioDevices.firstOrNull { it.type == out.type && it.hasCapability(AudioDevice.Capabilities.CapabilityRecord) }
         else c.audioDevices.firstOrNull { it.type == AudioDevice.Type.Microphone }
-    private fun routePrivate(c: Core, call: Call) {
-        if (call.outputAudioDevice?.type == AudioDevice.Type.Speaker) return      // the person chose speaker: keep it
+    private fun routePrivate(c: Core, call: Call, force: Boolean = false) {
+        if (!force && call.outputAudioDevice?.type == AudioDevice.Type.Speaker) return      // the person chose speaker: keep it
+        if (btDevice() != null) {                                       // earbuds / car connected: Android sends the call there
+            c.audioDevices.firstOrNull { it.type == AudioDevice.Type.Bluetooth }?.let { call.outputAudioDevice = it }
+            androidBt(true); return
+        }
+        if (btOn) androidBt(false)
         privateOut(c)?.let { if (call.outputAudioDevice?.id != it.id) { call.outputAudioDevice = it; inputFor(c, it)?.let { i -> call.inputAudioDevice = i } } }
     }
 
@@ -250,7 +298,9 @@ object VoiceManager {
                 .put("muted", c?.isMicEnabled == false)
                 .put("speaker", call.outputAudioDevice?.type == AudioDevice.Type.Speaker)
                 .put("bluetooth", call.outputAudioDevice?.type == AudioDevice.Type.Bluetooth)
-                .put("bt_avail", c?.audioDevices?.any { it.type == AudioDevice.Type.Bluetooth } == true))
+                .put("bt_avail", btAvailable())
+                .put("bluetooth", btOn || call.outputAudioDevice?.type == AudioDevice.Type.Bluetooth)
+                .put("audio", audioName(c, call)))
             if (calls.size > 1 && pausedOne != null && pausedOne != call)
                 o.put("held_call", JSONObject().put("peer", pausedOne.remoteAddress.username ?: "").put("duration", pausedOne.duration))
         }
@@ -301,17 +351,21 @@ object VoiceManager {
                     if (call.dir == Call.Dir.Incoming) answeredIncoming = true
                     VoiceService.instance?.foreground(true)
                 }
-                Call.State.OutgoingInit -> VoiceService.instance?.foreground(true)
+                Call.State.OutgoingInit -> { VoiceService.instance?.foreground(true); main.postDelayed({ core.currentCall?.let { routePrivate(core, it) } }, 300) }
+                Call.State.OutgoingRinging, Call.State.OutgoingEarlyMedia -> routePrivate(core, call)
                 Call.State.End, Call.State.Error, Call.State.Released -> {
                     Ringer.stop(); CallNotif.cancelIncoming(app)
                     if (state != Call.State.Released && call.dir == Call.Dir.Incoming && !answeredIncoming && !declinedIncoming)
                         CallNotif.missed(app, peer)
                     if (state == Call.State.Released) { answeredIncoming = false; declinedIncoming = false }
-                    if (core.callsNb == 0) VoiceService.instance?.foreground(false)
+                    if (core.callsNb == 0) { VoiceService.instance?.foreground(false); if (btOn) androidBt(false) }
                 }
                 else -> {}
             }
-            if (state == Call.State.StreamsRunning || state == Call.State.Connected) routePrivate(core, call)   // Bluetooth first, never stuck on the earpiece
+            if (state == Call.State.StreamsRunning || state == Call.State.Connected) {           // Bluetooth first, never stuck on the earpiece
+                routePrivate(core, call)
+                main.postDelayed({ core.currentCall?.let { if (it.outputAudioDevice?.type != AudioDevice.Type.Speaker) routePrivate(core, it) }; emit(snapshot()) }, 900)
+            }
             val o = JSONObject(snapshot()).put("type", "call").put("event", state?.name ?: "").put("message", message)
             if (state == Call.State.End || state == Call.State.Error || state == Call.State.Released) {
                 o.put("ended", true).put("reason", call.reason?.name ?: "")
