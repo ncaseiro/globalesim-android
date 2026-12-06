@@ -180,6 +180,11 @@ class MainActivity : Activity() {
     private fun hasLocation() = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
         checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
     private fun hasMic() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    private val BT_REQUEST = 10
+    private var btAsked = false
+    private fun hasBt() = Build.VERSION.SDK_INT < 31 || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+    /** Earbuds / car need "Nearby devices" (Android 12+). Ask once per app start, on a call — the call goes on either way. */
+    private fun askBtOnCall() { if (!hasBt() && !btAsked) { btAsked = true; runOnUiThread { requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), BT_REQUEST) } } }
     private fun askMic() {
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= 31) perms += Manifest.permission.BLUETOOTH_CONNECT
@@ -194,6 +199,7 @@ class MainActivity : Activity() {
                 val js = JSONObject().put("type", "perm").put("mic", hasMic()).toString()
                 web.evaluateJavascript("window.gsVoiceEvent && window.gsVoiceEvent($js)", null)
             }
+            BT_REQUEST -> if (hasBt()) VoiceManager.reloadAudio()
             GEO_REQUEST -> { pendingGeo?.let { (o, cb) -> cb.invoke(o, hasLocation(), false) }; pendingGeo = null }
             NOTIF_REQUEST -> {
                 VoiceService.start(this)
@@ -311,9 +317,9 @@ class MainActivity : Activity() {
         @JavascriptInterface fun voiceLogout() = VoiceManager.logout()
         @JavascriptInterface fun voiceState(): String = VoiceManager.snapshot()
         @JavascriptInterface
-        fun voiceCall(number: String) { if (!hasMic()) { runOnUiThread { askMic() }; return }; VoiceManager.call(number) }
+        fun voiceCall(number: String) { if (!hasMic()) { runOnUiThread { askMic() }; return }; askBtOnCall(); VoiceManager.call(number) }
         @JavascriptInterface
-        fun voiceAnswer() { if (!hasMic()) { runOnUiThread { askMic() }; return }; VoiceManager.answer() }
+        fun voiceAnswer() { if (!hasMic()) { runOnUiThread { askMic() }; return }; VoiceManager.answer(); askBtOnCall() }
         @JavascriptInterface fun voiceDecline() = VoiceManager.decline()
         @JavascriptInterface fun voiceHangup() = VoiceManager.hangup()
         @JavascriptInterface fun voiceHold(on: Boolean) = VoiceManager.hold(on)
@@ -324,6 +330,7 @@ class MainActivity : Activity() {
         @JavascriptInterface fun voiceDtmf(d: String) = VoiceManager.dtmf(d)
         @JavascriptInterface fun voiceMute(on: Boolean) = VoiceManager.mute(on)
         @JavascriptInterface fun voiceSpeaker(on: Boolean) = VoiceManager.speaker(on)
+        @JavascriptInterface fun voiceAudio(route: String) = VoiceManager.route(route)
 
         @JavascriptInterface
         fun openExternal(url: String) { val u = Uri.parse(url); if (isStore(u)) runOnUiThread { openOutside(u) } }

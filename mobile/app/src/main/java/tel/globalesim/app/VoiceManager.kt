@@ -195,6 +195,26 @@ object VoiceManager {
         emit(snapshot())
     }
 
+    /** The person picked where to hear the call: "bt" (earbuds / car), "speaker", or "phone" (earpiece / wired headset). */
+    fun route(r: String) = onMain {
+        val c = core ?: return@onMain
+        val call = c.currentCall ?: return@onMain
+        val outs = c.audioDevices.filter { it.hasCapability(AudioDevice.Capabilities.CapabilityPlay) }
+        val dev = when (r) {
+            "bt" -> outs.firstOrNull { it.type == AudioDevice.Type.Bluetooth }
+            "speaker" -> outs.firstOrNull { it.type == AudioDevice.Type.Speaker }
+            else -> outs.firstOrNull { it.type == AudioDevice.Type.Headset || it.type == AudioDevice.Type.Headphones } ?: outs.firstOrNull { it.type == AudioDevice.Type.Earpiece }
+        }
+        dev?.let { call.outputAudioDevice = it; inputFor(c, it)?.let { i -> call.inputAudioDevice = i } }
+        emit(snapshot())
+    }
+    /** Bluetooth permission was just given: look for the earbuds again and move the call there. */
+    fun reloadAudio() = onMain {
+        val c = core ?: return@onMain
+        try { c.reloadSoundDevices() } catch (e: Throwable) {}
+        main.postDelayed({ c.currentCall?.let { routePrivate(c, it) }; emit(snapshot()) }, 600)
+    }
+
     /** Where a call should sound when not on speaker: Bluetooth (car, earbuds) → wired headset → the phone's earpiece. */
     private fun privateOut(c: Core): AudioDevice? {
         val outs = c.audioDevices.filter { it.hasCapability(AudioDevice.Capabilities.CapabilityPlay) }
@@ -229,7 +249,8 @@ object VoiceManager {
                 .put("held", call.state == Call.State.Paused || call.state == Call.State.Pausing)
                 .put("muted", c?.isMicEnabled == false)
                 .put("speaker", call.outputAudioDevice?.type == AudioDevice.Type.Speaker)
-                .put("bluetooth", call.outputAudioDevice?.type == AudioDevice.Type.Bluetooth))
+                .put("bluetooth", call.outputAudioDevice?.type == AudioDevice.Type.Bluetooth)
+                .put("bt_avail", c?.audioDevices?.any { it.type == AudioDevice.Type.Bluetooth } == true))
             if (calls.size > 1 && pausedOne != null && pausedOne != call)
                 o.put("held_call", JSONObject().put("peer", pausedOne.remoteAddress.username ?: "").put("duration", pausedOne.duration))
         }
