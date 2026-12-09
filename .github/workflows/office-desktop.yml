@@ -1,0 +1,26 @@
+name: GlobaleSIM Office (Windows)
+# Builds the Windows installer on every push to the 'office-desktop' branch
+# and puts it on the release "office-desktop-latest".
+on:
+  push:
+    branches: [office-desktop]
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --no-audit --no-fund
+      - run: npx electron-builder --win nsis --publish never
+      - name: Publish installer
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: office-desktop-latest
+          name: GlobaleSIM Office for Windows (latest)
+          prerelease: false
+          files: dist/*.exe

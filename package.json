@@ -1,0 +1,20 @@
+{
+  "name": "globalesim-office",
+  "productName": "GlobaleSIM Office",
+  "version": "1.0.0",
+  "description": "GlobaleSIM Office — your business phone on Windows",
+  "author": "First Class Services LLC",
+  "main": "main.js",
+  "license": "UNLICENSED",
+  "scripts": { "start": "electron .", "dist": "electron-builder --win nsis --publish never" },
+  "devDependencies": { "electron": "^33.2.0", "electron-builder": "^25.1.8" },
+  "build": {
+    "appId": "tel.globalesim.office",
+    "productName": "GlobaleSIM Office",
+    "copyright": "First Class Services LLC",
+    "directories": { "output": "dist", "buildResources": "build" },
+    "files": ["main.js", "preload.js", "build/tray.png", "build/icon.png", "package.json"],
+    "win": { "target": ["nsis"], "icon": "build/icon.ico", "artifactName": "GlobaleSIM-Office-Setup-${version}.${ext}" },
+    "nsis": { "oneClick": true, "perMachine": false, "createDesktopShortcut": true, "createStartMenuShortcut": true, "shortcutName": "GlobaleSIM Office", "runAfterFinish": true }
+  }
+}
