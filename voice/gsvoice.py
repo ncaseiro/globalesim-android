@@ -1518,6 +1518,22 @@ def biz_closed(co, t=None):
     hm = lt.strftime("%H:%M")
     return not (span[0] <= hm < span[1])
 
+EXT_CLOSED_TEXT = "The person you are calling is not available right now. Please leave a voicemail after the tone, and they will call you back."
+
+def ext_closed(co, t=None):
+    """After hours for the extensions' own direct numbers (not the main number / departments):
+    hours_json["ext"] = {"enabled": true, "from": "06:00", "to": "19:00"} in the company's time zone, every day.
+    Outside that window a call to someone's direct number goes straight to their voicemail (emailed to them)."""
+    e = (json.loads(co["hours_json"] or "{}").get("ext")) or {}
+    if not e.get("enabled"): return False
+    try:
+        from zoneinfo import ZoneInfo
+        lt = (t or now()).astimezone(ZoneInfo(json.loads(co["hours_json"] or "{}").get("tz") or "America/Chicago"))
+    except Exception:
+        lt = (t or now())
+    f, to, hm = str(e.get("from") or "06:00"), str(e.get("to") or "19:00"), lt.strftime("%H:%M")
+    return not (f <= hm < to) if f < to else (to <= hm < f)
+
 def greet_file(co_id, kind):
     return os.path.join(C["data_dir"], "greet", f"co{co_id}-{kind}")
 
@@ -2514,6 +2530,15 @@ def _agi_modes(a, mode, args):
                             g = greet_file(co["id"], "main"); a.set("GS_GREET", g if os.path.exists(g + ".wav") else "beep")
                             a.set("GS_IVRNOW", "" if ivj_.get("options") else "1")      # greeting only (Business Number): no waiting for a key, go straight on
                         a.set("GS_CO", str(co["id"]))
+                    elif co and co["status"] == "active" and ext_closed(co):      # someone's direct number after hours: straight to their voicemail
+                        mode = "closed"
+                        g = greet_file(co["id"], "extclosed")
+                        if not os.path.exists(g + ".wav"):
+                            try: tts(EXT_CLOSED_TEXT, g, "en", co["voice"] if "voice" in co.keys() else "")
+                            except Exception as e_: sys.stderr.write("ext closed greeting %r\n" % e_)
+                        a.set("GS_GREET", g if os.path.exists(g + ".wav") else "vm-nobodyavail")
+                        a.set("GS_VMUSER", cust["sip_user"]); a.set("GS_CO", str(co["id"]))
+                        event(con, cust["sip_user"], "after_hours", caller)
                     a.set("GS_MODE", mode)
             elif C["test_user"] and (not C["company_did"] or did == digits(C["company_did"]) or not did):
                 a.set("GS_OK", "1"); a.set("GS_USER", C["test_user"]); a.set("GS_DIALS", f"PJSIP/{C['test_user']}"); a.set("GS_CALLID", "0"); a.set("GS_MAXMS", str(4 * 3600 * 1000))
