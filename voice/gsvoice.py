@@ -3557,10 +3557,19 @@ def api_route(method, path, q, body):
                 co = co_of(con, c)
                 return {"team": team_json(con, co, u) if co else []}
             if sub == "forward" and method == "POST":         # call forwarding + do not disturb
+                if body.get("dnd_only"):                        # just do not disturb on/off — forwarding stays exactly as it is
+                    con.execute("UPDATE customers SET dnd=? WHERE sip_user=?", (1 if body.get("dnd") else 0, u))
+                    event(con, u, "dnd_set", ("on" if body.get("dnd") else "off") + (f" by {str(body.get('by'))[:80]}" if body.get("by") else "")); con.commit()
+                    c = con.execute("SELECT * FROM customers WHERE sip_user=?", (u,)).fetchone()
+                    return cust_json(con, c)
                 mode = str(body.get("mode") or ""); to = digits(str(body.get("to") or ""))
+                rawto = str(body.get("to") or "").strip().upper()
                 if mode not in ("", "always", "busy", "noanswer", "busy_noanswer"): raise ApiError(400, "bad mode")
                 co = co_of(con, c)
-                if mode:
+                if mode and co and re.fullmatch(r"D\d{1,6}", rawto):   # forward to a department of the same company
+                    if not con.execute("SELECT 1 FROM departments WHERE id=? AND company_id=?", (int(rawto[1:]), co["id"])).fetchone(): raise ApiError(400, "no such department")
+                    to = rawto
+                elif mode:
                     if co and re.fullmatch(r"[1-8]\d\d", to):
                         if to == (c["ext"] or ""): raise ApiError(400, "can't forward to yourself")
                         if not con.execute("SELECT 1 FROM customers WHERE company_id=? AND ext=? AND status='active'", (co["id"], to)).fetchone(): raise ApiError(400, "no such extension")
