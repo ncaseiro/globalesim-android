@@ -1,7 +1,7 @@
 {
   "name": "globalesim-office",
   "productName": "GlobaleSIM Office",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "GlobaleSIM Office — your business phone on Windows",
   "author": "First Class Services LLC",
   "main": "main.js",
