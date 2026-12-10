@@ -591,6 +591,23 @@ def parked_calls(con, cid):
                     "seconds": int(e.get("ParkingDuration", "0") or 0), "parked_by": (r["display_name"] if r else "") or "", "parked_by_ext": (r["ext"] if r else "") or ""})
     return sorted(out, key=lambda x: x["slot"])
 
+def holdq_list(con, cid):
+    """Callers waiting on the hold line right now (oldest first): who they're waiting for, how long, their place in that line."""
+    out, pos = [], {}
+    for w in con.execute("SELECT * FROM hold_wait WHERE co=? AND state='wait' ORDER BY id", (cid,)):
+        pos[w["tgt"]] = pos.get(w["tgt"], 0) + 1
+        if w["tgt"].startswith("d:"):
+            d = con.execute("SELECT name FROM departments WHERE id=?", (int(w["tgt"][2:]),)).fetchone()
+            label, ext = (d["name"] if d else "Department"), "D" + w["tgt"][2:]
+        else:
+            us = [u for u in w["tgt"][2:].split(",") if u]
+            m = con.execute("SELECT display_name, ext FROM customers WHERE sip_user=?", (us[0],)).fetchone() if us else None
+            label = ((m["display_name"] or "") or ("Ext " + (m["ext"] or ""))) if m else "Someone"
+            ext = (m["ext"] or "") if m else ""
+        out.append({"id": w["id"], "caller": w["caller"] or "", "for": label, "for_ext": ext, "place": pos[w["tgt"]],
+                    "seconds": int(time.time() - (w["since"] or time.time()))})
+    return out
+
 # ---------------------------------------------------------------- departments
 def dept_list(con, cid):
     return [{"id": d["id"], "name": d["name"], "exts": json.loads(d["exts"] or "[]"), "did": d["did"] or ""} for d in
@@ -3366,6 +3383,24 @@ def api_route(method, path, q, body):
                     return company_json(con, company(con, cid))
                 raise ApiError(400, "bad request")
             if sub == "parked" and method == "GET": return {"parked": parked_calls(con, cid)}
+            if sub == "holdq" and method == "GET": return {"holdq": holdq_list(con, cid)}
+            if sub == "holdq_move" and method == "POST":   # owner moves a waiting caller to another person or department (rings them as soon as they're free)
+                hid = int(body.get("id") or 0); to = str(body.get("to") or "").strip().upper()
+                w = con.execute("SELECT * FROM hold_wait WHERE id=? AND co=? AND state='wait'", (hid, cid)).fetchone()
+                if not w: raise ApiError(404, "that caller is no longer waiting")
+                if re.fullmatch(r"D\d{1,6}", to):
+                    if not con.execute("SELECT 1 FROM departments WHERE id=? AND company_id=?", (int(to[1:]), cid)).fetchone(): raise ApiError(404, "no such department")
+                    tgt = f"d:{int(to[1:])}"
+                    people = hq_users(con, co, tgt)
+                elif re.fullmatch(r"[1-8]\d\d", to):
+                    m = con.execute("SELECT sip_user FROM customers WHERE company_id=? AND ext=? AND status='active'", (cid, to)).fetchone()
+                    if not m: raise ApiError(404, "no such extension")
+                    tgt = "u:" + m["sip_user"]; people = [m["sip_user"]]
+                else: raise ApiError(400, "pick a person or department")
+                if not people: raise ApiError(400, "nobody is in that department")
+                con.execute("UPDATE hold_wait SET tgt=?, users=? WHERE id=?", (tgt, ",".join(people), hid))
+                event(con, co["main_user"] or "", "hold_move", f"{w['tgt']} -> {tgt} {w['caller'] or ''} by {str(body.get('by') or '')[:80]}"); con.commit()
+                return {"ok": True, "holdq": holdq_list(con, cid)}
             if sub == "departments" and method == "GET": return {"departments": dept_list(con, cid)}
             if sub == "departments" and method == "POST":  # create / rename / set members / delete a department
                 did_ = int(body.get("id") or 0)
@@ -3400,7 +3435,7 @@ def api_route(method, path, q, body):
                     nums = [r["phone_id"] for r in con.execute("SELECT c.phone_id FROM customers c WHERE c.company_id=? AND c.did<>'' "
                                                                 "UNION SELECT d.phone_id FROM departments d WHERE d.company_id=? AND d.did<>''", (cid, cid))]
                     if any(x and carrier_of(x) == cn for x in nums): outage.append({"carrier": cn, "since": cs.get("since", "")})
-                return {"team": team, "departments": dl, "at": iso(now()), "outage": outage}
+                return {"team": team, "departments": dl, "at": iso(now()), "outage": outage, "holdq": holdq_list(con, cid)}
             if sub == "calls" and method == "GET":         # company call history (who answered, for which department)
                 ms = co_members(con, cid); names = {m["sip_user"]: {"name": m["display_name"] or "", "ext": m["ext"] or ""} for m in ms}
                 users = list(names) or [""]
