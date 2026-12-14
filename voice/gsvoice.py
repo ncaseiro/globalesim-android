@@ -2205,7 +2205,7 @@ DEPT_ORD_TXT = {"en": "You've reached {dept}. If you know the order number you a
                 "es": "Se ha comunicado con {dept}. Si sabe el número de orden por el que llama, márquelo ahora seguido de la tecla de número. O permanezca en la línea.",
                 "pt": "Você ligou para {dept}. Se você sabe o número da ordem sobre a qual está ligando, digite agora seguido da tecla jogo da velha. Ou continue na linha."}
 def dept_is_dispatch(name): return "dispatch" in (name or "").lower()
-def dept_ord_vars(a, co, d):
+def dept_ord_vars(a, co, d, con=None):
     """Calls to the Dispatch department (its own number, or chosen in the menu): ask for the order number first (Ace Doran)."""
     a.set("GS_DEPTORD", "")
     if not d or not dept_is_dispatch(d["name"]): return
@@ -2218,6 +2218,7 @@ def dept_ord_vars(a, co, d):
     if not os.path.exists(f + ".wav") and not tts(text, f, lang, co["voice"]): return
     if not os.path.exists(greet_file(co["id"], "hq-ordnf") + ".wav"): holdq_audio(co, h)
     a.set("GS_DEPTORD", "1"); a.set("GS_DORDF", f); a.set("GS_IVRORDW", greet_file(co["id"], "hq-ordw"))
+    if con is not None: order_warm(con, co)
 IVR_ORD_TXT = {"en": "If you know the order number you are calling about, enter it now, followed by the pound key.",
                "es": "Si sabe el número de orden por el que llama, márquelo ahora y luego oprima la tecla de número.",
                "pt": "Se você sabe o número da ordem sobre a qual está ligando, digite agora e depois tecle jogo da velha."}
@@ -2302,6 +2303,16 @@ def order_lookup(con, co, number):
         return j if isinstance(j, dict) else {}
     except Exception as e:
         sys.stderr.write("order_lookup %r\n" % e); return {"error": str(e)}
+def order_warm(con, co):
+    """A caller just reached Dispatch: ask the Office to have Bennett's order list ready (runs on its own, never delays the call)."""
+    url = C.get("order_hook_url") or (re.sub(r"app\.php.*$", "office.php?vhook=order", C["notify_url"]) if C.get("notify_url") else "")
+    if not url: return
+    url = url.replace("vhook=order", "vhook=warm")
+    try:
+        subprocess.Popen(["curl", "-s", "-m", "40", "-o", "/dev/null", "-X", "POST", "-H", "Content-Type: application/json", "-H", "X-GS-Token: " + (C["notify_token"] or C["api_token"]),
+                          "--data", json.dumps({"company_id": co["id"], "main_did": co_main_did(con, co)}), url],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception as e: sys.stderr.write("order_warm %r\n" % e)
 def hq_for_name(con, w):
     """Who the caller is waiting for, the way the phone says it: a person's first name, or the department."""
     if w["tgt"].startswith("d:"):
@@ -2694,7 +2705,7 @@ def _agi_modes(a, mode, args):
                             d, ms = dept_members(con, co, dnum["id"])
                             if d and ms:
                                 a.set("GS_DEPT", str(d["id"])); a.set("GS_DEPTNAME", dept_tag(d["name"])); a.set("GS_DIAL", dials(con, [m["sip_user"] for m in ms]))
-                                try: dept_ord_vars(a, co, d)
+                                try: dept_ord_vars(a, co, d, con)
                                 except Exception as e_: sys.stderr.write("dept_ord_vars %r\n" % e_)
                             else: a.set("GS_DIAL", dials(con, [cust["sip_user"]]))   # nobody in the department: the main line
                             con.execute("UPDATE calls SET dept=? WHERE id=?", (dept_tag(dnum["name"]), cur.lastrowid))
@@ -2778,7 +2789,7 @@ def _agi_modes(a, mode, args):
                     d, ms = dept_members(con, co, tg or 0)
                     if d and ms:
                         a.set("GS_DEPT", str(d["id"])); a.set("GS_DEPTNAME", dept_tag(d["name"]))
-                        try: dept_ord_vars(a, co, d)                  # Dispatch: "if you know the order number…" first
+                        try: dept_ord_vars(a, co, d, con)             # Dispatch: "if you know the order number…" first
                         except Exception as e_: sys.stderr.write("dept_ord_vars %r\n" % e_)
                         return "dial", dials(con, [m["sip_user"] for m in ms]), ms[0]["sip_user"]
                     typ, tg = "ext", None                 # empty department: the main line
