@@ -2263,7 +2263,7 @@ US_STATES = {"AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas",
     "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas", "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
     "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming", "DC": "D.C.", "ON": "Ontario", "QC": "Quebec", "BC": "British Columbia", "AB": "Alberta",
     "MB": "Manitoba", "SK": "Saskatchewan", "NS": "Nova Scotia", "NB": "New Brunswick", "NL": "Mexico", "CH": "Chihuahua", "CU": "Coahuila"}
-EQ_NAMES = [(r"^(SD|STEP ?DECK|SDK)", "step deck"), (r"^(DD|DOUBLE ?DROP|LOWBOY|LB)", "double drop"), (r"^RGN", "R G N"), (r"^(CN|CONESTOGA|CONS)", "Conestoga"),
+EQ_NAMES = [(r"^(SD|STEP ?DECK|SDK|D\b|DROP ?DECK)", "step deck"), (r"^(DD|DOUBLE ?DROP|LOWBOY|LB)", "double drop"), (r"^RGN", "R G N"), (r"^(CN|CONESTOGA|CONS)", "Conestoga"),
             (r"^(HS|HOT ?SHOT)", "hotshot"), (r"^(R|RF|RFR|REEFER)\b", "reefer"), (r"^(V|VN|VAN|DV)\b", "dry van"), (r"^(F|FT|FB|FLAT|FLATBED|FD)", "flatbed"),
             (r"^(PO|POWER ?ONLY)", "power only"), (r"^(TA|TANK)", "tanker")]
 def eq_say(eq):
@@ -2294,7 +2294,8 @@ def hq_for_name(con, w):
     m = con.execute("SELECT display_name FROM customers WHERE sip_user=?", (us[0],)).fetchone() if us else None
     return ((m["display_name"] or "").split() or [""])[0] if m else ""
 def order_speech(card, who, lang="en", connect=False):
-    """What the hold line reads out about an order, ending with 'press 1 / press 2' — or, from the main menu (connect=True), 'connecting you to <who>'."""
+    """What the phone reads out about an order: trailer first, then pickup date and lanes, length, total weight, rate —
+    ending with 'press 1 / press 2' (hold line) or, from the main menu (connect=True), 'connecting you to <who>'."""
     num = " ".join(card.get("order") or "")
     try: when = dt.date.fromisoformat(card.get("load") or "")
     except ValueError: when = None
@@ -2304,31 +2305,37 @@ def order_speech(card, who, lang="en", connect=False):
     w_ = (lambda d: f"{d:%A}, {d:%B} {d.day}") if lang == "en" else (lambda d: f"{d.day} de {MES[lang][d.month - 1]}")
     eq, o, d = eq_say(card.get("eq")), place_say(card.get("orig")), place_say(card.get("dest"))
     lbs = f"{int(card['weight']):,}" if card.get("weight") else ""
-    rate = f"{card['rate']:,.0f}" if isinstance(card.get("rate"), (int, float)) and card["rate"] > 0 and not covered else ""
+    try: ft = int(float(re.sub(r"[^0-9.]", "", str(card.get("length") or "")) or 0))
+    except ValueError: ft = 0
+    rate = f"{card['rate']:,.0f}" if isinstance(card.get("rate"), (int, float)) and card["rate"] > 0 else ""
     com = (card.get("commodity") or "").lower()
+    truck = " ".join(card.get("truck") or "")
     if lang == "es":
         t = [f"Orden {num}."]
-        t.append(f"Carga de {eq} de {o} a {d}." if eq else f"Carga de {o} a {d}.")
-        if when: t.append(f"Se recoge el {w_(when)}.")
-        if lbs: t.append(f"{lbs} libras" + (f" de {com}." if com else "."))
-        if covered: t.append("Esta carga ya está cubierta" + (f" por el camión {' '.join(card['truck'])}." if card.get("truck") else "."))
-        elif rate: t.append(f"La tarifa es de {rate} dólares.")
+        if eq: t.append(f"Esta carga es para {eq}.")
+        t.append((f"Se recoge el {w_(when)}, en {o}, con destino a {d}." if when else f"Se recoge en {o}, con destino a {d}."))
+        if ft: t.append(f"{ft} pies.")
+        if lbs: t.append(f"Peso total {lbs} libras" + (f", {com}." if com else "."))
+        if rate: t.append(f"La tarifa es de {rate} dólares.")
+        if covered: t.append("Esta carga ya está cubierta" + (f" por el camión {truck}." if truck else "."))
         t.append(f"Le comunico con {who or 'una persona'}. Por favor no cuelgue." if connect else f"Para avisarle a {who or 'la persona que le atenderá'} que llama por esta carga, oprima 1. Para marcar otro número de orden, oprima 2.")
     elif lang == "pt":
         t = [f"Ordem {num}."]
-        t.append(f"Carga de {eq} de {o} para {d}." if eq else f"Carga de {o} para {d}.")
-        if when: t.append(f"Coleta no dia {w_(when)}.")
-        if lbs: t.append(f"{lbs} libras" + (f" de {com}." if com else "."))
-        if covered: t.append("Esta carga já está coberta" + (f" pelo caminhão {' '.join(card['truck'])}." if card.get("truck") else "."))
-        elif rate: t.append(f"O valor é {rate} dólares.")
+        if eq: t.append(f"Esta carga é para {eq}.")
+        t.append((f"Coleta no dia {w_(when)}, em {o}, com destino a {d}." if when else f"Coleta em {o}, com destino a {d}."))
+        if ft: t.append(f"{ft} pés.")
+        if lbs: t.append(f"Peso total {lbs} libras" + (f", {com}." if com else "."))
+        if rate: t.append(f"O valor é {rate} dólares.")
+        if covered: t.append("Esta carga já está coberta" + (f" pelo caminhão {truck}." if truck else "."))
         t.append(f"Vou transferir você para {who or 'um atendente'}. Por favor, aguarde." if connect else f"Para avisar {who or 'quem vai atender'} que você está ligando sobre esta carga, tecle 1. Para digitar outro número de ordem, tecle 2.")
     else:
         t = [f"Order {num}."]
-        t.append(f"A {eq} load from {o}, to {d}." if eq else f"A load from {o}, to {d}.")
-        if when: t.append(f"It picks up {w_(when)}.")
-        if lbs: t.append(f"{lbs} pounds" + (f" of {com}." if com else "."))
-        if covered: t.append("This load is already covered" + (f" by truck {' '.join(card['truck'])}." if card.get("truck") else "."))
-        elif rate: t.append(f"The rate is {rate} dollars.")
+        if eq: t.append(f"This is for a {eq}.")
+        t.append((f"It picks up {w_(when)}, in {o}, going to {d}." if when else f"It picks up in {o}, going to {d}."))
+        if ft: t.append(f"{ft} feet.")
+        if lbs: t.append(f"Total weight {lbs} pounds" + (f", {com}." if com else "."))
+        if rate: t.append(f"The rate on this is {rate} dollars.")
+        if covered: t.append("This load is already covered" + (f" by truck {truck}." if truck else "."))
         t.append(f"Please hold while I connect you to {who or 'someone who can help'}." if connect else f"To let {who or 'the person who answers'} know you are calling about this load, press 1. To enter a different order number, press 2.")
     return " ".join(t)
 def order_thanks(who, lang="en"):
