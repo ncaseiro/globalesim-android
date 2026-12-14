@@ -2256,7 +2256,8 @@ def dept_ord_vars(a, co, d, con=None):
     if not os.path.exists(f + ".wav") and not tts(text, f, lang, co["voice"]): return
     if not os.path.exists(greet_file(co["id"], "hq-ordnf") + ".wav"): holdq_audio(co, h)
     a.set("GS_DEPTORD", "1"); a.set("GS_DORDF", f); a.set("GS_IVRORDW", greet_file(co["id"], "hq-ordw"))
-    if con is not None:                                   # a driver we know (caller card): "Good afternoon, Ronald. I see you're on order …"
+    hello_ = a.cmd("GET VARIABLE GS_HELLO").partition("(")[2].rstrip(")") == "1"
+    if con is not None and not hello_:                    # a driver we know (caller card): "Good afternoon, Ronald. I see you're on order …"
         try:
             phone = digits(a.cmd("GET FULL VARIABLE ${CALLERID(num)}").partition("(")[2].rstrip(")"))
             callid = a.cmd("GET VARIABLE GS_CALLID").partition("(")[2].rstrip(")") or "0"
@@ -2435,6 +2436,55 @@ def order_thanks(who, lang="en"):
 IVR_ORD_FIRST = {"en": ("Thank you for calling {name}. ", "If you know the order number you are calling about, please enter it now, followed by the pound sign. Or wait for our menu."),
                  "es": ("Gracias por llamar a {name}. ", "Si sabe el número de orden por el que llama, márquelo ahora seguido de la tecla de número. O espere nuestro menú."),
                  "pt": ("Obrigado por ligar para {name}. ", "Se você sabe o número da ordem sobre a qual está ligando, digite agora seguido da tecla jogo da velha. Ou aguarde o nosso menu.")}
+def menu_free_key(ivj):
+    """A menu key nobody uses, for "press N to hear your order" (9, then 6, then 0)."""
+    used = set((ivj.get("options") or {}).keys())
+    return next((k for k in ("9", "6", "0") if k not in used), "")
+def menu_hello(a, con, co, ivj, h, caller):
+    """Main menu, caller card found: 'Good afternoon, Nelson. Thank you for calling … ' + (drivers) the order question, then the menu."""
+    who = caller_lookup(con, co, caller)
+    if not who: return
+    import hashlib
+    lang = h.get("lang") if h.get("lang") in IVR_ORD_FIRST else "en"
+    try:
+        import zoneinfo; hr = dt.datetime.now(zoneinfo.ZoneInfo("America/Chicago")).hour
+    except Exception: hr = (dt.datetime.utcnow().hour - 6) % 24
+    first = ((who.get("name") or "").split() or [""])[0].title()
+    rest = (co["greeting"] or "").strip() or default_greeting(co, ivj)
+    m_ = re.match(r"^\s*((?:thank you|thanks|gracias|obrigad[oa]|welcome)\b[^.!?]*[.!?])\s*", rest, flags=re.I)
+    thanks = m_.group(1) if m_ else IVR_ORD_FIRST[lang][0].format(name=co["name"]).strip()
+    if m_: rest = rest[m_.end():].strip()
+    hi = {"en": ("Good morning", "Good afternoon", "Good evening"), "es": ("Buenos días", "Buenas tardes", "Buenas noches"),
+          "pt": ("Bom dia", "Boa tarde", "Boa noite")}[lang][0 if hr < 12 else (1 if hr < 18 else 2)]
+    t = [f"{hi}, {first}." if first else f"{hi}.", thanks]
+    o = who.get("order") or {}; key = menu_free_key(ivj)
+    def pl(x):
+        p_ = [q.strip() for q in (x or "").split(",")]
+        return place_say(p_[0].title() + (", " + p_[1].upper() if len(p_) > 1 and p_[1] else ""))
+    if who.get("truck"):                                  # a driver: the order question before the menu
+        if lang == "en":
+            if o.get("order") and key: t.append(f"I see you're on order {' '.join(o['order'])}, from {pl(o.get('orig'))}, to {pl(o.get('dest'))}. To hear the details of your order, press {key}.")
+            t.append("If you have an order number, please enter it now, followed by the pound sign. Or choose from the menu.")
+        elif lang == "es":
+            if o.get("order") and key: t.append(f"Veo que tiene la orden {' '.join(o['order'])}, de {pl(o.get('orig'))} a {pl(o.get('dest'))}. Para escuchar los datos de su orden, oprima {key}.")
+            t.append("Si tiene un número de orden, márquelo ahora seguido de la tecla de número. O elija una opción del menú.")
+        else:
+            if o.get("order") and key: t.append(f"Vejo que você está na ordem {' '.join(o['order'])}, de {pl(o.get('orig'))} para {pl(o.get('dest'))}. Para ouvir os dados da sua ordem, tecle {key}.")
+            t.append("Se você tem um número de ordem, digite agora seguido da tecla jogo da velha. Ou escolha uma opção do menu.")
+    f1 = hq_ord_file("g" + secrets.token_hex(4), "menu")
+    if not tts(" ".join(t), f1, lang, co["voice"]): return
+    rest_f = greet_file(co["id"], "main-ord-" + hashlib.md5((rest + "|" + (co["voice"] or "") + lang).encode()).hexdigest()[:10]) if rest else ""
+    if rest_f and not os.path.exists(rest_f + ".wav") and not tts(rest, rest_f, lang, co["voice"]): rest_f = ""
+    a.set("GS_GREET", f1); a.set("GS_IVRORD", rest_f); a.set("__GS_HELLO", "1")
+    if who.get("truck"):
+        a.set("GS_IVRORDW", greet_file(co["id"], "hq-ordw")); order_warm(con, co)
+        if not os.path.exists(greet_file(co["id"], "hq-ordw") + ".wav"): holdq_audio(co, h)
+        callid = a.cmd("GET VARIABLE GS_CALLID").partition("(")[2].rstrip(")") or "0"
+        if o.get("order") and key and callid.isdigit() and callid != "0":
+            os.makedirs(os.path.join(C["data_dir"], "hqord"), exist_ok=True)
+            with open(os.path.join(C["data_dir"], "hqord", f"c{callid}-mine.txt"), "w") as f_: f_.write(o["order"])
+            a.set("GS_MINEKEY", key)
+    event(con, co["main_user"] or "", "menu_hello", f"{who.get('name', '')} truck {who.get('truck', '')}"[:200])
 def ivr_ord_greeting(co, ivj, h):
     """Main menu with order lookup on: (1) "Thank you for calling X. If you know the order number … or wait for our menu."
     (2) the company's greeting without its own "thank you for calling" opening. Audio made once per wording (file name = hash)."""
@@ -2770,7 +2820,10 @@ def _agi_modes(a, mode, args):
                             g = greet_file(co["id"], "main"); a.set("GS_GREET", g if os.path.exists(g + ".wav") else "beep")
                             a.set("GS_IVRNOW", "" if ivj_.get("options") else "1")      # greeting only (Business Number): no waiting for a key, go straight on
                             hq_ = holdq_cfg(co)
-                            if False and hq_.get("ord") and ivj_.get("options"):        # (Dec 14: moved to the Dispatch line — the main menu stays a regular menu)
+                            if hq_.get("ord") and ivj_.get("options"):                  # a caller we know: greeted by name (unknown callers: the regular menu)
+                                try: menu_hello(a, con, co, ivj_, hq_, caller)
+                                except Exception as e_: sys.stderr.write("menu_hello %r\n" % e_)
+                            if False:
                                 try:
                                     f1_, f2_ = ivr_ord_greeting(co, ivj_, hq_)
                                     if f1_:
@@ -2857,8 +2910,13 @@ def _agi_modes(a, mode, args):
                 return "dial", dials(con, [m["sip_user"] for m in ms]), ms[0]["sip_user"]
             a.set("GS_ORDOK", "0"); a.set("GS_ORDSAY", ""); a.set("GS_DEPTORD", "")
             okey = digits(key)
+            mkey_ = a.cmd("GET VARIABLE GS_MINEKEY").partition("(")[2].rstrip(")")
+            callid_ = a.cmd("GET VARIABLE GS_CALLID").partition("(")[2].rstrip(")") or "0"
+            mine_ = os.path.join(C["data_dir"], "hqord", f"c{callid_}-mine.txt")
+            own_ = bool(co) and mkey_ != "" and key == mkey_ and os.path.exists(mine_)
+            if own_: okey = open(mine_).read().strip()
             if not co: act = ("invalid", "", "")
-            elif len(okey) >= 6 and holdq_cfg(co).get("ord"):          # an order # typed at the menu (Ace Doran): read the load, then ring Dispatch
+            elif (len(okey) >= 6 or own_) and holdq_cfg(co).get("ord"):   # an order # typed at the menu (Ace Doran) or "press 9 for your order": read it, ring Dispatch
                 h = holdq_cfg(co); lang = h.get("lang") if h.get("lang") in HQ_TXT else "en"
                 r = order_lookup(con, co, okey[:12]); card = r.get("order") if r.get("found") else None
                 if not card:
@@ -2873,7 +2931,7 @@ def _agi_modes(a, mode, args):
                     if callid.isdigit() and callid != "0":                 # if Dispatch is busy, the hold line already knows the order
                         with open(os.path.join(C["data_dir"], "hqord", f"c{callid}.json"), "w") as f_: json.dump(card, f_)
                     f = hq_ord_file("m" + secrets.token_hex(4), "say")
-                    if tts(order_speech(card, who, lang, connect=True), f, lang, co["voice"]):
+                    if tts(order_speech(card, who, lang, connect=True, own=own_), f, lang, co["voice"]):
                         a.set("GS_ORDOK", "1"); a.set("GS_ORDSAY", f); a.set("GS_ORDNUM", card.get("order") or okey)
                     event(con, co["main_user"] or "", "menu_order", f"{okey} read to caller, to {who or 'menu default'}")
             elif key == "t": act = resolve(ivr.get("timeout") or {"type": "ext", "target": None})
