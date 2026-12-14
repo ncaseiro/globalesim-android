@@ -62,12 +62,19 @@ def dispatch_part(s):
     s = s.replace(old_i, ' same => n(dial),GosubIf($["${GS_DEPTORD}" = "1"]?gs-ordask,s,1)\n same => n,Gosub(gs-holdq,s,1(x${GS_DEPT},${GS_DIAL}))\n', 1)
     return s, True
 
+DIRECT_OLD = ' same => n,Gosub(gs-holdq,s,1(x${GS_DEPT},${GS_DIALS}))\n'
+DIRECT_NEW = ' same => n,GosubIf($["${GS_DEPTORD}" = "1"]?gs-ordask,s,1)\n' + DIRECT_OLD
+def direct_part(s):
+    """Someone's own direct number: the order question before it rings them."""
+    if DIRECT_NEW in s or s.count(DIRECT_OLD) != 1: return s, False
+    return s.replace(DIRECT_OLD, DIRECT_NEW, 1), True
+
 s = open(P).read()
 if "GS_HQORD" in s:
-    s2, c1 = menu_part(s); s2, c2 = dispatch_part(s2)
-    if c1 or c2:
+    s2, c1 = menu_part(s); s2, c2 = dispatch_part(s2); s2, c3 = direct_part(s2)
+    if c1 or c2 or c3:
         shutil.copy(P, P + ".bak-" + time.strftime("%Y%m%d%H%M%S")); open(P, "w").write(s2)
-        print("order number question added to the Dispatch line" if c2 else "order number added to the main menu")
+        print("order number question added to the direct numbers" if c3 else ("order number question added to the Dispatch line" if c2 else "order number added to the main menu"))
     else: print("order lookup already installed")
     if sys.argv[1:2] and sys.argv[1].isdigit(): turn_on(int(sys.argv[1]))
     sys.exit(0)
@@ -140,7 +147,7 @@ if q and "X-GS-Order" not in s:
     i = s.index("[gs-qospre]"); j = s.index(" same => n,Return()\n", i)
     s = s[:j] + HDR + s[j:]
 else: print("note: [gs-qospre] not found — the Office won't get the order # header (everything else works)")
-s, _ = menu_part(s); s, _ = dispatch_part(s)
+s, _ = menu_part(s); s, _ = dispatch_part(s); s, _ = direct_part(s)
 open(P, "w").write(s)
 print("order lookup added to the hold line and the main menu")
 if sys.argv[1:2] and sys.argv[1].isdigit(): turn_on(int(sys.argv[1]))

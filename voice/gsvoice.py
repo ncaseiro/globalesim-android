@@ -2217,7 +2217,7 @@ def caller_lookup(con, co, phone):
         return j if isinstance(j, dict) and j.get("found") else {}
     except Exception as e:
         sys.stderr.write("caller_lookup %r\n" % e); return {}
-def caller_greeting(who, lang="en"):
+def caller_greeting(who, lang="en", target="Dispatch"):
     """'Good afternoon, Ronald. I see you're on order … press 1 …' (Central time)."""
     try:
         import zoneinfo; hr = dt.datetime.now(zoneinfo.ZoneInfo("America/Chicago")).hour
@@ -2231,27 +2231,36 @@ def caller_greeting(who, lang="en"):
         hi = "Buenos días" if hr < 12 else ("Buenas tardes" if hr < 19 else "Buenas noches")
         t = [f"{hi}, {first}."]
         if o.get("order"): t.append(f"Veo que tiene la orden {' '.join(o['order'])}, de {pl(o.get('orig'))} a {pl(o.get('dest'))}. Para escuchar los datos de esta orden, oprima 1.")
-        t.append("Si llama por otra orden, marque el número seguido de la tecla de número. O permanezca en la línea para hablar con Despacho.")
+        t.append(f"Si llama por otra orden, marque el número seguido de la tecla de número. O permanezca en la línea para hablar con {target}.")
     elif lang == "pt":
         hi = "Bom dia" if hr < 12 else ("Boa tarde" if hr < 19 else "Boa noite")
         t = [f"{hi}, {first}."]
         if o.get("order"): t.append(f"Vejo que você está na ordem {' '.join(o['order'])}, de {pl(o.get('orig'))} para {pl(o.get('dest'))}. Para ouvir os dados desta ordem, tecle 1.")
-        t.append("Se estiver ligando sobre outra ordem, digite o número seguido da tecla jogo da velha. Ou continue na linha para falar com o Despacho.")
+        t.append(f"Se estiver ligando sobre outra ordem, digite o número seguido da tecla jogo da velha. Ou continue na linha para falar com {target}.")
     else:
         hi = "Good morning" if hr < 12 else ("Good afternoon" if hr < 18 else "Good evening")
         t = [f"{hi}, {first}." if first else f"{hi}."]
         if o.get("order"): t.append(f"I see you're on order {' '.join(o['order'])}, from {pl(o.get('orig'))}, to {pl(o.get('dest'))}. To hear the details of your order, press 1.")
-        t.append("If you're calling about a different order, enter the order number followed by the pound sign. Or stay on the line to be connected to Dispatch.")
+        t.append(f"If you're calling about a different order, enter the order number followed by the pound sign. Or stay on the line to be connected to {target}.")
     return " ".join(t)
 def dept_ord_vars(a, co, d, con=None):
-    """Calls to the Dispatch department (its own number, or chosen in the menu): ask for the order number first (Ace Doran)."""
+    """Calls to the Dispatch department (its own number, or chosen in the menu): ask for the order number first (Ace Doran).
+    Brokerage and every other department: never."""
     a.set("GS_DEPTORD", "")
     if not d or not dept_is_dispatch(d["name"]): return
+    target_ord_vars(a, co, d["name"], con)
+def person_ord_vars(a, con, co, cust):
+    """Someone's own direct number (Charles, Doug, Ronald, Erica, Nelson): the same order question, then it rings them."""
+    a.set("GS_DEPTORD", "")
+    if not holdq_cfg(co).get("ord"): return
+    target_ord_vars(a, co, ((cust["display_name"] or "").split() or [""])[0].title() or f"extension {cust['ext']}", con)
+def target_ord_vars(a, co, target, con=None):
     h = holdq_cfg(co)
     if not h.get("ord"): return
     import hashlib
+    a.set("GS_ORDCO", str(co["id"])); a.set("GS_ORDWHO", target)
     lang = h.get("lang") if h.get("lang") in DEPT_ORD_TXT else "en"
-    text = DEPT_ORD_TXT[lang].format(dept=d["name"])
+    text = DEPT_ORD_TXT[lang].format(dept=target)
     f = greet_file(co["id"], "dept-ord-" + hashlib.md5((text + "|" + (co["voice"] or "") + lang).encode()).hexdigest()[:10])
     if not os.path.exists(f + ".wav") and not tts(text, f, lang, co["voice"]): return
     if not os.path.exists(greet_file(co["id"], "hq-ordnf") + ".wav"): holdq_audio(co, h)
@@ -2264,7 +2273,7 @@ def dept_ord_vars(a, co, d, con=None):
             who = caller_lookup(con, co, phone)
             if who:
                 gf = hq_ord_file("g" + secrets.token_hex(4), "hi")
-                if tts(caller_greeting(who, lang), gf, lang, co["voice"]):
+                if tts(caller_greeting(who, lang, target), gf, lang, co["voice"]):
                     a.set("GS_DORDF", gf)
                     if (who.get("order") or {}).get("order") and callid.isdigit() and callid != "0":
                         os.makedirs(os.path.join(C["data_dir"], "hqord"), exist_ok=True)
@@ -2503,6 +2512,7 @@ def ivr_ord_greeting(co, ivj, h):
     f1 = greet_file(co["id"], "ivr-ord-" + hashlib.md5((first + "|" + (co["voice"] or "") + lang).encode()).hexdigest()[:10])
     if not os.path.exists(f1 + ".wav") and not tts(first, f1, lang, co["voice"]): return "", ""
     return f1, (rest_f if rest_f and os.path.exists(rest_f + ".wav") else "")
+def is_winchester(card): return any("winchester" in (card.get(k) or "").lower() for k in ("orig", "dest"))
 def hq_ord_file(hid, kind): return os.path.join(C["data_dir"], "hqord", (f"h{int(hid)}" if str(hid).isdigit() else str(hid)) + f"-{kind}")
 def hq_ord_clean(hid):
     for f in glob.glob(os.path.join(C["data_dir"], "hqord", f"h{int(hid)}-*")):
@@ -2840,6 +2850,9 @@ def _agi_modes(a, mode, args):
                         a.set("GS_GREET", g if os.path.exists(g + ".wav") else "vm-nobodyavail")
                         a.set("GS_VMUSER", cust["sip_user"]); a.set("GS_CO", str(co["id"]))
                         event(con, cust["sip_user"], "after_hours", caller)
+                    if mode == "" and co and co["status"] == "active" and co["main_user"] != cust["sip_user"]:   # someone's direct number
+                        try: person_ord_vars(a, con, co, cust)
+                        except Exception as e_: sys.stderr.write("person_ord_vars %r\n" % e_)
                     a.set("GS_MODE", mode)
             elif C["test_user"] and (not C["company_did"] or did == digits(C["company_did"]) or not did):
                 a.set("GS_OK", "1"); a.set("GS_USER", C["test_user"]); a.set("GS_DIALS", f"PJSIP/{C['test_user']}"); a.set("GS_CALLID", "0"); a.set("GS_MAXMS", str(4 * 3600 * 1000))
@@ -2931,7 +2944,9 @@ def _agi_modes(a, mode, args):
                     if callid.isdigit() and callid != "0":                 # if Dispatch is busy, the hold line already knows the order
                         with open(os.path.join(C["data_dir"], "hqord", f"c{callid}.json"), "w") as f_: json.dump(card, f_)
                     f = hq_ord_file("m" + secrets.token_hex(4), "say")
-                    if tts(order_speech(card, who, lang, connect=True, own=own_), f, lang, co["voice"]):
+                    if is_winchester(card):                          # Winchester loads: nothing read out, just connected
+                        a.set("GS_ORDOK", "1"); a.set("GS_ORDSAY", "silence/1"); a.set("GS_ORDNUM", card.get("order") or okey)
+                    elif tts(order_speech(card, who, lang, connect=True, own=own_), f, lang, co["voice"]):
                         a.set("GS_ORDOK", "1"); a.set("GS_ORDSAY", f); a.set("GS_ORDNUM", card.get("order") or okey)
                     event(con, co["main_user"] or "", "menu_order", f"{okey} read to caller, to {who or 'menu default'}")
             elif key == "t": act = resolve(ivr.get("timeout") or {"type": "ext", "target": None})
@@ -3047,7 +3062,9 @@ def _agi_modes(a, mode, args):
             elif sub_ == "dorder":                   # hq dorder <dept id> <order #> → read the load (Dispatch line), then it rings Dispatch
                 a.set("GS_ORDOK", "0"); a.set("GS_ORDSAY", "")
                 dep = con.execute("SELECT * FROM departments WHERE id=?", (int(args[2]) if len(args) > 2 and (args[2] or "").isdigit() else 0,)).fetchone()
-                co = company(con, dep["company_id"]) if dep else None
+                oco_ = a.cmd("GET VARIABLE GS_ORDCO").partition("(")[2].rstrip(")")
+                owho_ = a.cmd("GET VARIABLE GS_ORDWHO").partition("(")[2].rstrip(")")
+                co = company(con, dep["company_id"]) if dep else (company(con, int(oco_)) if oco_.isdigit() else None)
                 if not co: return
                 h = holdq_cfg(co); lang = h.get("lang") if h.get("lang") in HQ_TXT else "en"
                 num = digits(args[3] if len(args) > 3 else "")[:12]
@@ -3062,7 +3079,9 @@ def _agi_modes(a, mode, args):
                 if callid.isdigit() and callid != "0":             # if Dispatch is busy, the hold line already knows the order
                     with open(os.path.join(C["data_dir"], "hqord", f"c{callid}.json"), "w") as f_: json.dump(card, f_)
                 f = hq_ord_file("d" + secrets.token_hex(4), "say")
-                if tts(order_speech(card, dep["name"], lang, connect=True, own=own_), f, lang, co["voice"]):
+                if is_winchester(card):                             # Winchester loads: nothing read out, just connected
+                    a.set("GS_ORDOK", "1"); a.set("GS_ORDSAY", "silence/1"); a.set("GS_ORDNUM", card.get("order") or num)
+                elif tts(order_speech(card, owho_ or (dep["name"] if dep else ""), lang, connect=True, own=own_), f, lang, co["voice"]):
                     a.set("GS_ORDOK", "1"); a.set("GS_ORDSAY", f); a.set("GS_ORDNUM", card.get("order") or num)
                 event(con, co["main_user"] or "", "dispatch_order", f"{num} read to caller")
             elif sub_ in ("order", "orderok"):     # hq order <id> <order #> → read it out | hq orderok <id> → the caller pressed 1: tag the call
@@ -3080,7 +3099,10 @@ def _agi_modes(a, mode, args):
                     if not card: event(con, co["main_user"] or "", "hold_order", f"{num} not found {r.get('error', '')}"[:200]); return
                     con.execute("UPDATE hold_wait SET ord_card=?, ord_ok=0 WHERE id=?", (json.dumps(card), hid)); con.commit()
                     f = hq_ord_file(hid, "say" + secrets.token_hex(3))
-                    if tts(order_speech(card, who, lang), f, lang, co["voice"]):
+                    if is_winchester(card):                          # Winchester: nothing read out — tag it for the person answering, back to the music
+                        con.execute("UPDATE hold_wait SET ord_ok=1 WHERE id=?", (hid,)); con.commit()
+                        if tts(order_thanks(who, lang), f, lang, co["voice"]): a.set("GS_ORDOK", "1"); a.set("GS_ORDSAY", f); a.set("GS_ORDNUM", card.get("order") or num)
+                    elif tts(order_speech(card, who, lang), f, lang, co["voice"]):
                         a.set("GS_ORDOK", "1"); a.set("GS_ORDSAY", f); a.set("GS_ORDNUM", card.get("order") or num)
                     event(con, co["main_user"] or "", "hold_order", f"{num} read to {w['caller'] or ''}")
                 else:
