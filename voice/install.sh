@@ -533,13 +533,32 @@ exten => s,1,GotoIf(\$["\${GS_ACT}" = "repeat"]?gs-ivr,s,menu)
 ; Hold line: the person / department being called is busy → answer, hold music + the owner's announcements, ring through as soon as
 ; someone is free (first come, first served); after 2 minutes offer "press 1 for a call back". ARG1 = x<department id>, ARG2 = dial string.
 ; The music plays a little quieter than the spoken messages (GS_HQMV, set in Company settings); the volume is back to normal before ringing.
+; Order lookup (GS_HQORD, Ace Doran): the caller can type an order #, hears the load read back, and presses 1 so the person answering sees it.
 [gs-holdq]
 exten => s,1,AGI(gs-agi.py,hq,start,\${ARG1},\${ARG2},\${GS_CALLID},\${CALLERID(num)})
  same => n,GotoIf(\$["\${GS_HQ}" != "1"]?out)
  same => n,Answer()
  same => n,ExecIf(\$["\${GS_ANS}" = ""]?Set(GS_ANS=\${EPOCH}))
  same => n,Playback(\${GS_HQMSG})
- same => n,Set(VOLUME(TX)=\${GS_HQMV})
+ same => n,GotoIf(\$["\${GS_HQORD}" != "1"]?moh)
+ same => n,Set(GS_ORDTRY=0)
+ same => n(ord),Read(GS_ORDN,\${GS_HQORDF},12,,1,7)
+ same => n,GotoIf(\$["\${GS_ORDN}" = ""]?moh)
+ same => n,Set(GS_ORDTRY=\$[\${GS_ORDTRY} + 1])
+ same => n,Playback(\${GS_HQORDW})
+ same => n,AGI(gs-agi.py,hq,order,\${GS_HQID},\${GS_ORDN})
+ same => n,GotoIf(\$["\${GS_ORDOK}" != "1"]?ordnf)
+ same => n,Read(GS_ORDK,\${GS_ORDSAY},1,,1,7)
+ same => n,GotoIf(\$["\${GS_ORDK}" = "1"]?ordyes)
+ same => n,GotoIf(\$["\${GS_ORDK}" = "2" & \${GS_ORDTRY} < 3]?ord)
+ same => n,Goto(moh)
+ same => n(ordyes),AGI(gs-agi.py,hq,orderok,\${GS_HQID})
+ same => n,Set(__GS_ORDHDR=\${GS_ORDNUM})
+ same => n,ExecIf(\$["\${GS_ORDTHX}" != ""]?Playback(\${GS_ORDTHX}))
+ same => n,Goto(moh)
+ same => n(ordnf),Playback(\${GS_ORDSAY})
+ same => n,GotoIf(\$[\${GS_ORDTRY} < 2]?ord)
+ same => n(moh),Set(VOLUME(TX)=\${GS_HQMV})
  same => n,StartMusicOnHold(\${GS_MOH})
  same => n(loop),Wait(3)
  same => n,AGI(gs-agi.py,hq,poll,\${GS_HQID})
@@ -620,6 +639,7 @@ exten => s,1,AGI(gs-agi.py,qos,\${ARG1},\${CHANNEL(rtcp,all)},\${CHANNEL(pjsip,r
 [gs-qospre]
 exten => s,1,Set(CHANNEL(hangup_handler_push)=gs-qos,s,1(\${ARG1}))
  same => n,ExecIf(\$["\${ARG2}" != ""]?Set(PJSIP_HEADER(add,X-GS-Dept)=\${ARG2}))
+ same => n,ExecIf(\$["\${GS_ORDHDR}" != ""]?Set(PJSIP_HEADER(add,X-GS-Order)=\${GS_ORDHDR}))
  same => n,Return()
 
 ; After every customer call: charge the minutes (rounded up) and run the robocall check

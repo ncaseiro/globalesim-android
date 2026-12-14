@@ -8,7 +8,7 @@ One file, Python standard library only. Used two ways:
 Data: SQLite at /var/lib/gsvoice/gsvoice.db.  Config: /etc/gsvoice/gsvoice.json.
 Customer SIP logins are written to /etc/asterisk/pjsip_customers.conf (suspended customers are left out).
 """
-import datetime as dt, hmac, json, math, os, random, re, secrets, socket, sqlite3, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import datetime as dt, glob, hmac, json, math, os, random, re, secrets, socket, sqlite3, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CONF_PATH = os.environ.get("GSVOICE_CONF", "/etc/gsvoice/gsvoice.json")
@@ -158,6 +158,9 @@ def db():
     con.execute("CREATE TABLE IF NOT EXISTS hold_wait (id INTEGER PRIMARY KEY, co INTEGER, tgt TEXT, users TEXT, caller TEXT, callid INTEGER, "
                 "since REAL, state TEXT DEFAULT 'wait', ann_at REAL DEFAULT 0, ann_i INTEGER DEFAULT 0, offer_at REAL DEFAULT 0)")
     if "holdq_json" not in {r[1] for r in con.execute("PRAGMA table_info(companies)")}: con.execute("ALTER TABLE companies ADD COLUMN holdq_json TEXT")
+    hw = {r[1] for r in con.execute("PRAGMA table_info(hold_wait)")}      # order # the caller entered while waiting (Ace Doran: Bennett TMS)
+    if "ord_card" not in hw: con.execute("ALTER TABLE hold_wait ADD COLUMN ord_card TEXT")
+    if "ord_ok" not in hw: con.execute("ALTER TABLE hold_wait ADD COLUMN ord_ok INTEGER DEFAULT 0")
     if "cell" not in {r[1] for r in con.execute("PRAGMA table_info(customers)")}: con.execute("ALTER TABLE customers ADD COLUMN cell TEXT")
     # GlobaleSIM Free: a GlobaleSIM ID per account, contacts and app-to-app chat
     if "gsid" not in {r[1] for r in con.execute("PRAGMA table_info(customers)")}: con.execute("ALTER TABLE customers ADD COLUMN gsid TEXT")
@@ -604,8 +607,12 @@ def holdq_list(con, cid):
             m = con.execute("SELECT display_name, ext FROM customers WHERE sip_user=?", (us[0],)).fetchone() if us else None
             label = ((m["display_name"] or "") or ("Ext " + (m["ext"] or ""))) if m else "Someone"
             ext = (m["ext"] or "") if m else ""
+        oc = None
+        if "ord_ok" in w.keys() and w["ord_ok"] and w["ord_card"]:
+            try: oc = json.loads(w["ord_card"])
+            except ValueError: oc = None
         out.append({"id": w["id"], "caller": w["caller"] or "", "for": label, "for_ext": ext, "place": pos[w["tgt"]],
-                    "seconds": int(time.time() - (w["since"] or time.time()))})
+                    "seconds": int(time.time() - (w["since"] or time.time())), "order": oc})
     return out
 
 # ---------------------------------------------------------------- departments
@@ -2182,7 +2189,7 @@ class Agi:
         self.cmd(f'SET VARIABLE {k} "{v}"')
 
 # ---------------------------------------------------------------- hold line: a busy person/department → the caller waits with music, then rings through
-HQ_DEFAULT = {"on": False, "every": 45, "offer": 120, "max": 900, "lang": "en", "ann": [], "mvol": -2}   # mvol: music volume (0 normal, -2 a little lower … -4)
+HQ_DEFAULT = {"on": False, "every": 45, "offer": 120, "max": 900, "lang": "en", "ann": [], "mvol": -2, "ord": False}   # ord: "enter your order number" (Bennett TMS)   # mvol: music volume (0 normal, -2 a little lower … -4)
 def holdq_cfg(co):
     try: h = json.loads((co["holdq_json"] if "holdq_json" in co.keys() else None) or "{}")
     except ValueError: h = {}
@@ -2194,10 +2201,16 @@ HQ_TXT = {"en": ("Thank you for holding. The person you are calling is on anothe
                  "Para que le devolvamos la llamada, oprima 1. O permanezca en la línea.", "Gracias. Le devolveremos la llamada lo antes posible. Adiós."),
           "pt": ("Obrigado por aguardar. A pessoa que você está ligando está em outra chamada. Por favor, aguarde; sua chamada será atendida por ordem de chegada.",
                  "Para que retornemos a sua ligação, tecle 1. Ou continue na linha.", "Obrigado. Retornaremos a sua ligação o mais rápido possível. Até logo.")}
+HQ_ORD_TXT = {"en": ("If you know the order number you are calling about, enter it now, then press pound. Or just stay on the line.",
+                     "Sorry, I could not find that order number.", "One moment."),
+              "es": ("Si sabe el número de orden por el que llama, márquelo ahora y luego oprima la tecla de número. O permanezca en la línea.",
+                     "Lo siento, no encontré ese número de orden.", "Un momento."),
+              "pt": ("Se você sabe o número da ordem sobre a qual está ligando, digite agora e depois tecle jogo da velha. Ou continue na linha.",
+                     "Desculpe, não encontrei esse número de ordem.", "Um momento.")}
 def holdq_audio(co, h, force=False):
-    """Make the hold-line prompts (intro, callback offer, goodbye) and the owner's announcements as audio files."""
+    """Make the hold-line prompts (intro, callback offer, goodbye, order-number prompts) and the owner's announcements as audio files."""
     lang = h.get("lang") if h.get("lang") in HQ_TXT else "en"
-    for kind, text in zip(("hq-intro", "hq-offer", "hq-cb"), HQ_TXT[lang]):
+    for kind, text in list(zip(("hq-intro", "hq-offer", "hq-cb"), HQ_TXT[lang])) + (list(zip(("hq-ord", "hq-ordnf", "hq-ordw"), HQ_ORD_TXT[lang])) if h.get("ord") else []):
         f = greet_file(co["id"], kind)
         if force or not os.path.exists(f + ".wav"): tts(text, f, lang, co["voice"])
     for i in range(5):
@@ -2237,6 +2250,93 @@ def fmt_us_(n):
     d = digits(n or "")
     if len(d) == 11 and d[0] == "1": d = d[1:]
     return f"({d[:3]}) {d[3:6]}-{d[6:]}" if len(d) == 10 else d
+
+# ---------------------------------------------------------------- hold line: "enter your order number" (Ace Doran: Bennett TMS)
+US_STATES = {"AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California", "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware",
+    "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois", "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky",
+    "LA": "Louisiana", "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota", "MS": "Mississippi", "MO": "Missouri",
+    "MT": "Montana", "NE": "Nebraska", "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey", "NM": "New Mexico", "NY": "New York",
+    "NC": "North Carolina", "ND": "North Dakota", "OH": "Ohio", "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania", "RI": "Rhode Island",
+    "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas", "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
+    "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming", "DC": "D.C.", "ON": "Ontario", "QC": "Quebec", "BC": "British Columbia", "AB": "Alberta",
+    "MB": "Manitoba", "SK": "Saskatchewan", "NS": "Nova Scotia", "NB": "New Brunswick", "NL": "Mexico", "CH": "Chihuahua", "CU": "Coahuila"}
+EQ_NAMES = [(r"^(SD|STEP ?DECK|SDK)", "step deck"), (r"^(DD|DOUBLE ?DROP|LOWBOY|LB)", "double drop"), (r"^RGN", "R G N"), (r"^(CN|CONESTOGA|CONS)", "Conestoga"),
+            (r"^(HS|HOT ?SHOT)", "hotshot"), (r"^(R|RF|RFR|REEFER)\b", "reefer"), (r"^(V|VN|VAN|DV)\b", "dry van"), (r"^(F|FT|FB|FLAT|FLATBED|FD)", "flatbed"),
+            (r"^(PO|POWER ?ONLY)", "power only"), (r"^(TA|TANK)", "tanker")]
+def eq_say(eq):
+    e = (eq or "").strip().upper()
+    for pat, name in EQ_NAMES:
+        if re.match(pat, e): return name
+    return " ".join(e) if 0 < len(e) <= 4 else e.lower()
+def place_say(p):
+    m = re.match(r"^(.*?),\s*([A-Z]{2})$", (p or "").strip())
+    return f"{m.group(1)}, {US_STATES.get(m.group(2), m.group(2))}" if m else (p or "")
+def order_lookup(con, co, number):
+    """The website's Office (office.php ?vhook=order) asks Bennett TMS for one of the company's orders. {} when not found / not answering."""
+    url = C.get("order_hook_url") or (re.sub(r"app\.php.*$", "office.php?vhook=order", C["notify_url"]) if C.get("notify_url") else "")
+    if not url: return {}
+    try:
+        req = urllib.request.Request(url, data=json.dumps({"company_id": co["id"], "main_did": co_main_did(con, co), "order": number}).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "X-GS-Token": C["notify_token"] or C["api_token"]})
+        j = json.loads(urllib.request.urlopen(req, timeout=12).read() or b"{}")
+        return j if isinstance(j, dict) else {}
+    except Exception as e:
+        sys.stderr.write("order_lookup %r\n" % e); return {"error": str(e)}
+def hq_for_name(con, w):
+    """Who the caller is waiting for, the way the phone says it: a person's first name, or the department."""
+    if w["tgt"].startswith("d:"):
+        d = con.execute("SELECT name FROM departments WHERE id=?", (int(w["tgt"][2:]),)).fetchone()
+        return (d["name"] if d else "") or ""
+    us = [u for u in (w["users"] or "").split(",") if u]
+    m = con.execute("SELECT display_name FROM customers WHERE sip_user=?", (us[0],)).fetchone() if us else None
+    return ((m["display_name"] or "").split() or [""])[0] if m else ""
+def order_speech(card, who, lang="en"):
+    """What the hold line reads out about an order, ending with 'press 1 / press 2'."""
+    num = " ".join(card.get("order") or "")
+    try: when = dt.date.fromisoformat(card.get("load") or "")
+    except ValueError: when = None
+    covered = (card.get("status") or "U")[:1] not in ("U", "")
+    MES = {"es": "enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split(),
+           "pt": "janeiro fevereiro março abril maio junho julho agosto setembro outubro novembro dezembro".split()}
+    w_ = (lambda d: f"{d:%A}, {d:%B} {d.day}") if lang == "en" else (lambda d: f"{d.day} de {MES[lang][d.month - 1]}")
+    eq, o, d = eq_say(card.get("eq")), place_say(card.get("orig")), place_say(card.get("dest"))
+    lbs = f"{int(card['weight']):,}" if card.get("weight") else ""
+    rate = f"{card['rate']:,.0f}" if isinstance(card.get("rate"), (int, float)) and card["rate"] > 0 and not covered else ""
+    com = (card.get("commodity") or "").lower()
+    if lang == "es":
+        t = [f"Orden {num}."]
+        t.append(f"Carga de {eq} de {o} a {d}." if eq else f"Carga de {o} a {d}.")
+        if when: t.append(f"Se recoge el {w_(when)}.")
+        if lbs: t.append(f"{lbs} libras" + (f" de {com}." if com else "."))
+        if covered: t.append("Esta carga ya está cubierta.")
+        elif rate: t.append(f"La tarifa es de {rate} dólares.")
+        t.append(f"Para avisarle a {who or 'la persona que le atenderá'} que llama por esta carga, oprima 1. Para marcar otro número de orden, oprima 2.")
+    elif lang == "pt":
+        t = [f"Ordem {num}."]
+        t.append(f"Carga de {eq} de {o} para {d}." if eq else f"Carga de {o} para {d}.")
+        if when: t.append(f"Coleta no dia {w_(when)}.")
+        if lbs: t.append(f"{lbs} libras" + (f" de {com}." if com else "."))
+        if covered: t.append("Esta carga já está coberta.")
+        elif rate: t.append(f"O valor é {rate} dólares.")
+        t.append(f"Para avisar {who or 'quem vai atender'} que você está ligando sobre esta carga, tecle 1. Para digitar outro número de ordem, tecle 2.")
+    else:
+        t = [f"Order {num}."]
+        t.append(f"A {eq} load from {o}, to {d}." if eq else f"A load from {o}, to {d}.")
+        if when: t.append(f"It picks up {w_(when)}.")
+        if lbs: t.append(f"{lbs} pounds" + (f" of {com}." if com else "."))
+        if covered: t.append("This load is already covered.")
+        elif rate: t.append(f"The rate is {rate} dollars.")
+        t.append(f"To let {who or 'the person who answers'} know you are calling about this load, press 1. To enter a different order number, press 2.")
+    return " ".join(t)
+def order_thanks(who, lang="en"):
+    if lang == "es": return f"Gracias. {who or 'La persona que le atienda'} tendrá los datos de su carga al contestar. Por favor permanezca en la línea."
+    if lang == "pt": return f"Obrigado. {who or 'Quem atender'} vai ter os dados da sua carga ao atender. Por favor, continue na linha."
+    return f"Thank you. {who or 'The person who answers'} will have your load details when they pick up. Please stay on the line."
+def hq_ord_file(hid, kind): return os.path.join(C["data_dir"], "hqord", f"h{int(hid)}-{kind}")
+def hq_ord_clean(hid):
+    for f in glob.glob(os.path.join(C["data_dir"], "hqord", f"h{int(hid)}-*")):
+        try: os.remove(f)
+        except OSError: pass
 
 def hq_users(con, co, tgt):
     """The people a waiting call is for: 'd:<dept id>' → the department's members; 'u:a,b' → those lines."""
@@ -2718,10 +2818,38 @@ def _agi_modes(a, mode, args):
                 a.set("GS_HQ", "1"); a.set("GS_HQID", str(cur_.lastrowid)); a.set("GS_HQMSG", intro if os.path.exists(intro + ".wav") else "beep")
                 a.set("GS_MOH", f"co{co['id']}" if moh_files(co["id"]) else "default"); a.set("GS_HQMV", str(int(h.get("mvol", -2))))
                 a.set("GS_HQOFFERF", greet_file(co["id"], "hq-offer")); a.set("GS_HQCBF", greet_file(co["id"], "hq-cb"))
+                if h.get("ord") and os.path.exists(greet_file(co["id"], "hq-ord") + ".wav"):   # "if you know the order number…"
+                    a.set("GS_HQORD", "1"); a.set("GS_HQORDF", greet_file(co["id"], "hq-ord"))
+                    a.set("GS_HQORDNF", greet_file(co["id"], "hq-ordnf")); a.set("GS_HQORDW", greet_file(co["id"], "hq-ordw"))
                 event(con, co["main_user"] or "", "hold", f"{tgt} waiting")
+            elif sub_ in ("order", "orderok"):     # hq order <id> <order #> → read it out | hq orderok <id> → the caller pressed 1: tag the call
+                hid = int(args[2]) if len(args) > 2 and (args[2] or "").isdigit() else 0
+                a.set("GS_ORDOK", "0"); a.set("GS_ORDSAY", ""); a.set("GS_ORDTHX", "")
+                w = con.execute("SELECT * FROM hold_wait WHERE id=?", (hid,)).fetchone()
+                co = company(con, w["co"]) if w else None
+                if not co: return
+                h = holdq_cfg(co); lang = h.get("lang") if h.get("lang") in HQ_TXT else "en"; who = hq_for_name(con, w)
+                if sub_ == "order":
+                    num = digits(args[3] if len(args) > 3 else "")[:12]
+                    r = order_lookup(con, co, num) if num else {}
+                    card = r.get("order") if r.get("found") else None
+                    a.set("GS_ORDSAY", greet_file(co["id"], "hq-ordnf"))
+                    if not card: event(con, co["main_user"] or "", "hold_order", f"{num} not found {r.get('error', '')}"[:200]); return
+                    con.execute("UPDATE hold_wait SET ord_card=?, ord_ok=0 WHERE id=?", (json.dumps(card), hid)); con.commit()
+                    f = hq_ord_file(hid, "say" + secrets.token_hex(3))
+                    if tts(order_speech(card, who, lang), f, lang, co["voice"]):
+                        a.set("GS_ORDOK", "1"); a.set("GS_ORDSAY", f); a.set("GS_ORDNUM", card.get("order") or num)
+                    event(con, co["main_user"] or "", "hold_order", f"{num} read to {w['caller'] or ''}")
+                else:
+                    if not w["ord_card"]: return
+                    con.execute("UPDATE hold_wait SET ord_ok=1 WHERE id=?", (hid,)); con.commit()
+                    f = hq_ord_file(hid, "thx")
+                    if tts(order_thanks(who, lang), f, lang, co["voice"]): a.set("GS_ORDTHX", f)
+                    a.set("GS_ORDOK", "1")
             elif sub_ in ("poll", "callback", "gone"):
                 hid = int(args[2]) if len(args) > 2 and (args[2] or "").isdigit() else 0
                 w = con.execute("SELECT * FROM hold_wait WHERE id=?", (hid,)).fetchone()
+                if sub_ == "gone": hq_ord_clean(hid)
                 if not w: return
                 co = company(con, w["co"]); h = holdq_cfg(co) if co else HQ_DEFAULT
                 if sub_ == "gone":
@@ -2763,7 +2891,7 @@ def _agi_modes(a, mode, args):
                     free = [u for u in free if u in pr["on"] and not (con.execute("SELECT dnd FROM customers WHERE sip_user=?", (u,)).fetchone() or {"dnd": 0})["dnd"]] or ([] if any(u in pr["on"] for u in people) else free)
                 first_ = con.execute("SELECT id FROM hold_wait WHERE co=? AND tgt=? AND state='wait' ORDER BY id LIMIT 1", (w["co"], w["tgt"])).fetchone()
                 if free and first_ and first_["id"] == hid:
-                    con.execute("DELETE FROM hold_wait WHERE id=?", (hid,))
+                    con.execute("DELETE FROM hold_wait WHERE id=?", (hid,)); hq_ord_clean(hid)
                     ds = dials(con, free); a.set("GS_DIAL", ds); a.set("GS_DIALS", ds); a.set("GS_HQGO", "1"); return
                 t = time.time()
                 if el >= h["offer"] and t - (w["offer_at"] or 0) >= h["offer"] and os.path.exists(greet_file(co["id"], "hq-offer") + ".wav"):
@@ -3311,9 +3439,10 @@ def api_route(method, path, q, body):
                 h = {"on": bool(body.get("on")), "every": max(20, min(300, int(body.get("every") or 45))), "offer": max(30, min(900, int(body.get("offer") or 120))),
                      "max": max(120, min(3600, int(body.get("max") or 900))), "lang": str(body.get("lang") or old.get("lang") or "en")[:5],
                      "ann": [str(x).strip()[:400] for x in (body.get("ann") or []) if str(x).strip()][:5],
-                     "mvol": int(body["mvol"]) if str(body.get("mvol", "")).lstrip("-").isdigit() and int(body["mvol"]) in (0, -2, -3, -4) else old.get("mvol", -2)}
+                     "mvol": int(body["mvol"]) if str(body.get("mvol", "")).lstrip("-").isdigit() and int(body["mvol"]) in (0, -2, -3, -4) else old.get("mvol", -2),
+                     "ord": bool(body["ord"]) if "ord" in body else bool(old.get("ord"))}
                 con.execute("UPDATE companies SET holdq_json=? WHERE id=?", (json.dumps(h), cid)); con.commit()
-                holdq_audio(co, h, force=h["ann"] != old.get("ann") or h["lang"] != old.get("lang"))
+                holdq_audio(co, h, force=h["ann"] != old.get("ann") or h["lang"] != old.get("lang") or (h["ord"] and not old.get("ord")))
                 return company_json(con, company(con, cid))
             if sub == "hours" and method == "POST":
                 h = {"enabled": bool(body.get("enabled")), "tz": str(body.get("tz") or "America/Chicago")[:40], "days": {}}

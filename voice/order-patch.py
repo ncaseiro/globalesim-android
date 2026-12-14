@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Hold line: "If you know the order number you're calling about, enter it now" (Ace Doran: Bennett TMS).
+Rewrites [gs-holdq] in /etc/asterisk/extensions.conf and adds the X-GS-Order header (the Office shows the order when it rings)."""
+import json, re, shutil, sqlite3, sys, time
+P = "/etc/asterisk/extensions.conf"
+
+def turn_on(cid):
+    """order-patch.py <company id>: switch "enter your order number" on for that company (it can be switched off in the Office settings)."""
+    try: db = json.load(open("/etc/gsvoice/gsvoice.json")).get("db") or "/var/lib/gsvoice/gsvoice.db"
+    except Exception: db = "/var/lib/gsvoice/gsvoice.db"
+    con = sqlite3.connect(db, timeout=10)
+    r = con.execute("SELECT name, holdq_json FROM companies WHERE id=?", (cid,)).fetchone()
+    if not r: print(f"company {cid} not found"); return
+    h = json.loads(r[1] or "{}"); h["ord"] = True
+    con.execute("UPDATE companies SET holdq_json=? WHERE id=?", (json.dumps(h), cid)); con.commit()
+    print(f"order lookup switched on for {r[0]}" + ("" if h.get("on") else " — NOTE: the hold line itself is OFF; turn it on in Office > Company settings"))
+
+s = open(P).read()
+if "GS_HQORD" in s:
+    print("order lookup already installed")
+    if sys.argv[1:2] and sys.argv[1].isdigit(): turn_on(int(sys.argv[1]))
+    sys.exit(0)
+NEW = """; Hold line: the person / department being called is busy → answer, hold music + the owner's announcements, ring through as soon as
+; someone is free (first come, first served); after 2 minutes offer "press 1 for a call back". ARG1 = x<department id>, ARG2 = dial string.
+; The music plays a little quieter than the spoken messages (GS_HQMV, set in Company settings); the volume is back to normal before ringing.
+; Order lookup (GS_HQORD, Ace Doran): the caller can type an order #, hears the load read back, and presses 1 so the person answering sees it.
+[gs-holdq]
+exten => s,1,AGI(gs-agi.py,hq,start,${ARG1},${ARG2},${GS_CALLID},${CALLERID(num)})
+ same => n,GotoIf($["${GS_HQ}" != "1"]?out)
+ same => n,Answer()
+ same => n,ExecIf($["${GS_ANS}" = ""]?Set(GS_ANS=${EPOCH}))
+ same => n,Playback(${GS_HQMSG})
+ same => n,GotoIf($["${GS_HQORD}" != "1"]?moh)
+ same => n,Set(GS_ORDTRY=0)
+ same => n(ord),Read(GS_ORDN,${GS_HQORDF},12,,1,7)
+ same => n,GotoIf($["${GS_ORDN}" = ""]?moh)
+ same => n,Set(GS_ORDTRY=$[${GS_ORDTRY} + 1])
+ same => n,Playback(${GS_HQORDW})
+ same => n,AGI(gs-agi.py,hq,order,${GS_HQID},${GS_ORDN})
+ same => n,GotoIf($["${GS_ORDOK}" != "1"]?ordnf)
+ same => n,Read(GS_ORDK,${GS_ORDSAY},1,,1,7)
+ same => n,GotoIf($["${GS_ORDK}" = "1"]?ordyes)
+ same => n,GotoIf($["${GS_ORDK}" = "2" & ${GS_ORDTRY} < 3]?ord)
+ same => n,Goto(moh)
+ same => n(ordyes),AGI(gs-agi.py,hq,orderok,${GS_HQID})
+ same => n,Set(__GS_ORDHDR=${GS_ORDNUM})
+ same => n,ExecIf($["${GS_ORDTHX}" != ""]?Playback(${GS_ORDTHX}))
+ same => n,Goto(moh)
+ same => n(ordnf),Playback(${GS_ORDSAY})
+ same => n,GotoIf($[${GS_ORDTRY} < 2]?ord)
+ same => n(moh),Set(VOLUME(TX)=${GS_HQMV})
+ same => n,StartMusicOnHold(${GS_MOH})
+ same => n(loop),Wait(3)
+ same => n,AGI(gs-agi.py,hq,poll,${GS_HQID})
+ same => n,GotoIf($["${GS_HQGO}" = "1"]?go)
+ same => n,GotoIf($["${GS_HQVM}" = "1"]?go)
+ same => n,GotoIf($["${GS_HQOFFERNOW}" = "1"]?offer)
+ same => n,GotoIf($["${GS_HQANN}" != ""]?ann)
+ same => n,Goto(loop)
+ same => n(ann),StopMusicOnHold()
+ same => n,Set(VOLUME(TX)=0)
+ same => n,Playback(${GS_HQANN})
+ same => n,Set(VOLUME(TX)=${GS_HQMV})
+ same => n,StartMusicOnHold(${GS_MOH})
+ same => n,Goto(loop)
+ same => n(offer),StopMusicOnHold()
+ same => n,Set(VOLUME(TX)=0)
+ same => n,Read(GS_HQK,${GS_HQOFFERF},1,,1,5)
+ same => n,GotoIf($["${GS_HQK}" = "1"]?cb)
+ same => n,Set(VOLUME(TX)=${GS_HQMV})
+ same => n,StartMusicOnHold(${GS_MOH})
+ same => n,Goto(loop)
+ same => n(cb),AGI(gs-agi.py,hq,callback,${GS_HQID})
+ same => n,Playback(${GS_HQCBF})
+ same => n,Hangup()
+ same => n(go),StopMusicOnHold()
+ same => n,Set(VOLUME(TX)=0)
+ same => n(out),Return()
+exten => h,1,AGI(gs-agi.py,hq,gone,${GS_HQID})
+
+"""
+m = re.search(r"^; Hold line: the person / department.*?(?=^; A department's own direct number|^\[gs-dept\])", s, re.M | re.S)
+if not m: print("[gs-holdq] not found"); sys.exit(1)
+HDR = ' same => n,ExecIf($["${GS_ORDHDR}" != ""]?Set(PJSIP_HEADER(add,X-GS-Order)=${GS_ORDHDR}))\n'
+q = re.search(r"^\[gs-qospre\]\n(?:.*\n)*? same => n,Return\(\)\n", s[m.end():], re.M)
+shutil.copy(P, P + ".bak-" + time.strftime("%Y%m%d%H%M%S"))
+s = s[:m.start()] + NEW + s[m.end():]
+if q and "X-GS-Order" not in s:
+    i = s.index("[gs-qospre]"); j = s.index(" same => n,Return()\n", i)
+    s = s[:j] + HDR + s[j:]
+else: print("note: [gs-qospre] not found — the Office won't get the order # header (everything else works)")
+open(P, "w").write(s)
+print("order lookup added to the hold line")
+if sys.argv[1:2] and sys.argv[1].isdigit(): turn_on(int(sys.argv[1]))
