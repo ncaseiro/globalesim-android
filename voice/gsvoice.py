@@ -2335,6 +2335,27 @@ def order_thanks(who, lang="en"):
     if lang == "es": return f"Gracias. {who or 'La persona que le atienda'} tendrá los datos de su carga al contestar. Por favor permanezca en la línea."
     if lang == "pt": return f"Obrigado. {who or 'Quem atender'} vai ter os dados da sua carga ao atender. Por favor, continue na linha."
     return f"Thank you. {who or 'The person who answers'} will have your load details when they pick up. Please stay on the line."
+IVR_ORD_FIRST = {"en": ("Thank you for calling {name}. ", "If you know the order number you are calling about, please enter it now, followed by the pound sign. Or wait for our menu."),
+                 "es": ("Gracias por llamar a {name}. ", "Si sabe el número de orden por el que llama, márquelo ahora seguido de la tecla de número. O espere nuestro menú."),
+                 "pt": ("Obrigado por ligar para {name}. ", "Se você sabe o número da ordem sobre a qual está ligando, digite agora seguido da tecla jogo da velha. Ou aguarde o nosso menu.")}
+def ivr_ord_greeting(co, ivj, h):
+    """Main menu with order lookup on: (1) "Thank you for calling X. If you know the order number … or wait for our menu."
+    (2) the company's greeting without its own "thank you for calling" opening. Audio made once per wording (file name = hash)."""
+    import hashlib
+    lang = h.get("lang") if h.get("lang") in IVR_ORD_FIRST else "en"
+    thanks, ask = IVR_ORD_FIRST[lang]
+    rec = bool(co["rec_main"]) if "rec_main" in co.keys() else False
+    first = (ask if rec else thanks.format(name=co["name"]) + ask)       # their own recording keeps its own welcome
+    if rec: rest_f = greet_file(co["id"], "main")
+    else:
+        rest = (co["greeting"] or "").strip() or default_greeting(co, ivj)
+        m_ = re.match(r"^\s*((?:thank you|thanks|gracias|obrigad[oa]|welcome)\b[^.!?]*[.!?])\s*", rest, flags=re.I)
+        if m_: first = m_.group(1) + " " + ask; rest = rest[m_.end():].strip()   # keep their own "thank you for calling …" words
+        rest_f = greet_file(co["id"], "main-ord-" + hashlib.md5((rest + "|" + (co["voice"] or "") + lang).encode()).hexdigest()[:10]) if rest else ""
+        if rest_f and not os.path.exists(rest_f + ".wav") and not tts(rest, rest_f, lang, co["voice"]): rest_f = greet_file(co["id"], "main")
+    f1 = greet_file(co["id"], "ivr-ord-" + hashlib.md5((first + "|" + (co["voice"] or "") + lang).encode()).hexdigest()[:10])
+    if not os.path.exists(f1 + ".wav") and not tts(first, f1, lang, co["voice"]): return "", ""
+    return f1, (rest_f if rest_f and os.path.exists(rest_f + ".wav") else "")
 def hq_ord_file(hid, kind): return os.path.join(C["data_dir"], "hqord", (f"h{int(hid)}" if str(hid).isdigit() else str(hid)) + f"-{kind}")
 def hq_ord_clean(hid):
     for f in glob.glob(os.path.join(C["data_dir"], "hqord", f"h{int(hid)}-*")):
@@ -2649,10 +2670,14 @@ def _agi_modes(a, mode, args):
                             mode = "ivr"
                             g = greet_file(co["id"], "main"); a.set("GS_GREET", g if os.path.exists(g + ".wav") else "beep")
                             a.set("GS_IVRNOW", "" if ivj_.get("options") else "1")      # greeting only (Business Number): no waiting for a key, go straight on
-                            hq_ = holdq_cfg(co); go_ = greet_file(co["id"], "ivr-ord")
-                            if hq_.get("ord") and ivj_.get("options"):                  # Ace Doran: "if you know the order number … enter it now"
-                                if not os.path.exists(go_ + ".wav"): holdq_audio(co, hq_)
-                                if os.path.exists(go_ + ".wav"): a.set("GS_IVRORD", go_); a.set("GS_IVRORDW", greet_file(co["id"], "hq-ordw"))
+                            hq_ = holdq_cfg(co)
+                            if hq_.get("ord") and ivj_.get("options"):                  # Ace Doran: "Thank you for calling … if you know the order number, enter it now … or wait for our menu"
+                                try:
+                                    f1_, f2_ = ivr_ord_greeting(co, ivj_, hq_)
+                                    if f1_:
+                                        a.set("GS_GREET", f1_); a.set("GS_IVRORD", f2_ or ""); a.set("GS_IVRORDW", greet_file(co["id"], "hq-ordw"))
+                                        if not os.path.exists(greet_file(co["id"], "hq-ordw") + ".wav"): holdq_audio(co, hq_)
+                                except Exception as e_: sys.stderr.write("ivr_ord_greeting %r\n" % e_)
                         a.set("GS_CO", str(co["id"]))
                     elif co and co["status"] == "active" and ext_closed(co):      # someone's direct number after hours: straight to their voicemail
                         mode = "closed"
