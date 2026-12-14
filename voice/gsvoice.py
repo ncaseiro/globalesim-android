@@ -2383,6 +2383,24 @@ def hq_for_name(con, w):
     us = [u for u in (w["users"] or "").split(",") if u]
     m = con.execute("SELECT display_name FROM customers WHERE sip_user=?", (us[0],)).fetchone() if us else None
     return ((m["display_name"] or "").split() or [""])[0] if m else ""
+def num_words(n, lang="en"):
+    """3700 → 'three thousand seven hundred' (the voice read '3,700' as 'three … seven hundred'). Other languages: plain digits."""
+    n = int(round(n))
+    if lang != "en" or n < 0 or n >= 10**9: return str(n)
+    ones = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+    tens = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+    def u100(x):
+        w = []
+        if x >= 100: w += [ones[x // 100], "hundred"]; x %= 100
+        if x >= 20: w.append(tens[x // 10] + ("-" + ones[x % 10] if x % 10 else ""))
+        elif x or not w: w.append(ones[x])
+        return " ".join(w)
+    if n == 0: return "zero"
+    out = []
+    for size, name in ((10**6, "million"), (1000, "thousand"), (1, "")):
+        if n >= size:
+            out.append(u100(n // size) + (" " + name if name else "")); n %= size
+    return " ".join(out)
 def order_speech(card, who, lang="en", connect=False, own=False):
     """What the phone reads out about an order: trailer first, then pickup date and lanes, length, total weight, rate —
     ending with 'press 1 / press 2' (hold line) or, from the main menu (connect=True), 'connecting you to <who>'."""
@@ -2394,11 +2412,11 @@ def order_speech(card, who, lang="en", connect=False, own=False):
            "pt": "janeiro fevereiro março abril maio junho julho agosto setembro outubro novembro dezembro".split()}
     w_ = (lambda d: f"{d:%A}, {d:%B} {d.day}") if lang == "en" else (lambda d: f"{d.day} de {MES[lang][d.month - 1]}")
     eq, o, d = eq_say(card.get("eq")), place_say(card.get("orig")), place_say(card.get("dest"))
-    lbs = f"{int(card['weight']):,}" if card.get("weight") else ""
+    lbs = num_words(card["weight"], lang) if card.get("weight") else ""
     try: ft = int(float(re.sub(r"[^0-9.]", "", str(card.get("length") or "")) or 0))
     except ValueError: ft = 0
     winchester = any("winchester" in (card.get(k) or "").lower() for k in ("orig", "dest"))     # Winchester (IWT) loads: never a rate
-    rate = f"{card['rate']:,.0f}" if isinstance(card.get("rate"), (int, float)) and card["rate"] > 0 and not covered and not winchester and not own else ""
+    rate = num_words(card["rate"], lang) if isinstance(card.get("rate"), (int, float)) and card["rate"] > 0 and not covered and not winchester and not own else ""
     com = (card.get("commodity") or "").lower()
     truck = " ".join(card.get("truck") or "")
     if lang == "es":
