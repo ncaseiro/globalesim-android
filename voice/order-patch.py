@@ -32,11 +32,42 @@ def menu_part(s):
     k = s.index("exten => t,1,", i)
     return s[:k] + MENU_EXT + s[k:], True
 
+ORDASK = """; Dispatch (its own number, or chosen in the menu), order lookup on: "You've reached Dispatch. If you know the order number …, or stay on the line."
+; The load is read back (covered loads: no details; Winchester loads: no rate), then it rings Dispatch as usual.
+[gs-ordask]
+exten => s,1,Answer()
+ same => n,ExecIf($["${GS_ANS}" = ""]?Set(GS_ANS=${EPOCH}))
+ same => n,Set(__GS_ORDASKED=1)
+ same => n,Set(GS_ORDTRY=0)
+ same => n(ask),Read(GS_ORDN,${GS_DORDF},12,,1,6)
+ same => n,GotoIf($["${GS_ORDN}" = ""]?out)
+ same => n,Set(GS_ORDTRY=$[${GS_ORDTRY} + 1])
+ same => n,ExecIf($["${GS_IVRORDW}" != ""]?Playback(${GS_IVRORDW}))
+ same => n,AGI(gs-agi.py,hq,dorder,${GS_DEPT},${GS_ORDN})
+ same => n,GotoIf($["${GS_ORDOK}" != "1"]?nf)
+ same => n,Playback(${GS_ORDSAY})
+ same => n,Set(__GS_ORDHDR=${GS_ORDNUM})
+ same => n,Goto(out)
+ same => n(nf),ExecIf($["${GS_ORDSAY}" != ""]?Playback(${GS_ORDSAY}))
+ same => n,GotoIf($[${GS_ORDTRY} < 2]?ask)
+ same => n(out),Return()
+
+"""
+def dispatch_part(s):
+    if "[gs-ordask]" in s: return s, False
+    old_d = "[gs-dept]\nexten => s,1,Gosub(gs-holdq,s,1(x${GS_DEPT},${GS_DIAL}))\n"
+    old_i = " same => n(dial),Gosub(gs-holdq,s,1(x${GS_DEPT},${GS_DIAL}))\n"
+    if old_d not in s or old_i not in s: print("note: Dispatch order question not added (menu layout not recognised)"); return s, False
+    s = s.replace(old_d, ORDASK + '[gs-dept]\nexten => s,1,GosubIf($["${GS_DEPTORD}" = "1"]?gs-ordask,s,1)\n same => n,Gosub(gs-holdq,s,1(x${GS_DEPT},${GS_DIAL}))\n', 1)
+    s = s.replace(old_i, ' same => n(dial),GosubIf($["${GS_DEPTORD}" = "1"]?gs-ordask,s,1)\n same => n,Gosub(gs-holdq,s,1(x${GS_DEPT},${GS_DIAL}))\n', 1)
+    return s, True
+
 s = open(P).read()
 if "GS_HQORD" in s:
-    s2, changed = menu_part(s)
-    if changed:
-        shutil.copy(P, P + ".bak-" + time.strftime("%Y%m%d%H%M%S")); open(P, "w").write(s2); print("order number added to the main menu")
+    s2, c1 = menu_part(s); s2, c2 = dispatch_part(s2)
+    if c1 or c2:
+        shutil.copy(P, P + ".bak-" + time.strftime("%Y%m%d%H%M%S")); open(P, "w").write(s2)
+        print("order number question added to the Dispatch line" if c2 else "order number added to the main menu")
     else: print("order lookup already installed")
     if sys.argv[1:2] and sys.argv[1].isdigit(): turn_on(int(sys.argv[1]))
     sys.exit(0)
@@ -109,7 +140,7 @@ if q and "X-GS-Order" not in s:
     i = s.index("[gs-qospre]"); j = s.index(" same => n,Return()\n", i)
     s = s[:j] + HDR + s[j:]
 else: print("note: [gs-qospre] not found — the Office won't get the order # header (everything else works)")
-s, _ = menu_part(s)
+s, _ = menu_part(s); s, _ = dispatch_part(s)
 open(P, "w").write(s)
 print("order lookup added to the hold line and the main menu")
 if sys.argv[1:2] and sys.argv[1].isdigit(): turn_on(int(sys.argv[1]))

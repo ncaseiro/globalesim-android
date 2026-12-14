@@ -2201,6 +2201,23 @@ HQ_TXT = {"en": ("Thank you for holding. The person you are calling is on anothe
                  "Para que le devolvamos la llamada, oprima 1. O permanezca en la línea.", "Gracias. Le devolveremos la llamada lo antes posible. Adiós."),
           "pt": ("Obrigado por aguardar. A pessoa que você está ligando está em outra chamada. Por favor, aguarde; sua chamada será atendida por ordem de chegada.",
                  "Para que retornemos a sua ligação, tecle 1. Ou continue na linha.", "Obrigado. Retornaremos a sua ligação o mais rápido possível. Até logo.")}
+DEPT_ORD_TXT = {"en": "You've reached {dept}. If you know the order number you are calling about, please enter it now, followed by the pound sign. Or stay on the line.",
+                "es": "Se ha comunicado con {dept}. Si sabe el número de orden por el que llama, márquelo ahora seguido de la tecla de número. O permanezca en la línea.",
+                "pt": "Você ligou para {dept}. Se você sabe o número da ordem sobre a qual está ligando, digite agora seguido da tecla jogo da velha. Ou continue na linha."}
+def dept_is_dispatch(name): return "dispatch" in (name or "").lower()
+def dept_ord_vars(a, co, d):
+    """Calls to the Dispatch department (its own number, or chosen in the menu): ask for the order number first (Ace Doran)."""
+    a.set("GS_DEPTORD", "")
+    if not d or not dept_is_dispatch(d["name"]): return
+    h = holdq_cfg(co)
+    if not h.get("ord"): return
+    import hashlib
+    lang = h.get("lang") if h.get("lang") in DEPT_ORD_TXT else "en"
+    text = DEPT_ORD_TXT[lang].format(dept=d["name"])
+    f = greet_file(co["id"], "dept-ord-" + hashlib.md5((text + "|" + (co["voice"] or "") + lang).encode()).hexdigest()[:10])
+    if not os.path.exists(f + ".wav") and not tts(text, f, lang, co["voice"]): return
+    if not os.path.exists(greet_file(co["id"], "hq-ordnf") + ".wav"): holdq_audio(co, h)
+    a.set("GS_DEPTORD", "1"); a.set("GS_DORDF", f); a.set("GS_IVRORDW", greet_file(co["id"], "hq-ordw"))
 IVR_ORD_TXT = {"en": "If you know the order number you are calling about, enter it now, followed by the pound key.",
                "es": "Si sabe el número de orden por el que llama, márquelo ahora y luego oprima la tecla de número.",
                "pt": "Se você sabe o número da ordem sobre a qual está ligando, digite agora e depois tecle jogo da velha."}
@@ -2307,35 +2324,45 @@ def order_speech(card, who, lang="en", connect=False):
     lbs = f"{int(card['weight']):,}" if card.get("weight") else ""
     try: ft = int(float(re.sub(r"[^0-9.]", "", str(card.get("length") or "")) or 0))
     except ValueError: ft = 0
-    rate = f"{card['rate']:,.0f}" if isinstance(card.get("rate"), (int, float)) and card["rate"] > 0 else ""
+    winchester = any("winchester" in (card.get(k) or "").lower() for k in ("orig", "dest"))     # Winchester (IWT) loads: never a rate
+    rate = f"{card['rate']:,.0f}" if isinstance(card.get("rate"), (int, float)) and card["rate"] > 0 and not covered and not winchester else ""
     com = (card.get("commodity") or "").lower()
     truck = " ".join(card.get("truck") or "")
     if lang == "es":
         t = [f"Orden {num}."]
+        if covered:                                                              # covered: no details, no rate — just transfer
+            t.append("Esta carga ya está cubierta" + (f" por el camión {truck}." if truck else "."))
+            t.append(f"Le comunico con {who or 'una persona'}. Por favor no cuelgue." if connect else f"Para avisarle a {who or 'la persona que le atenderá'} que llama por esta carga, oprima 1. Para marcar otro número de orden, oprima 2.")
+            return " ".join(t)
         if eq: t.append(f"Esta carga es para {eq}.")
         t.append((f"Se recoge el {w_(when)}, en {o}, con destino a {d}." if when else f"Se recoge en {o}, con destino a {d}."))
         if ft: t.append(f"{ft} pies.")
         if lbs: t.append(f"Peso total {lbs} libras" + (f", {com}." if com else "."))
         if rate: t.append(f"La tarifa es de {rate} dólares.")
-        if covered: t.append("Esta carga ya está cubierta" + (f" por el camión {truck}." if truck else "."))
         t.append(f"Le comunico con {who or 'una persona'}. Por favor no cuelgue." if connect else f"Para avisarle a {who or 'la persona que le atenderá'} que llama por esta carga, oprima 1. Para marcar otro número de orden, oprima 2.")
     elif lang == "pt":
         t = [f"Ordem {num}."]
+        if covered:
+            t.append("Esta carga já está coberta" + (f" pelo caminhão {truck}." if truck else "."))
+            t.append(f"Vou transferir você para {who or 'um atendente'}. Por favor, aguarde." if connect else f"Para avisar {who or 'quem vai atender'} que você está ligando sobre esta carga, tecle 1. Para digitar outro número de ordem, tecle 2.")
+            return " ".join(t)
         if eq: t.append(f"Esta carga é para {eq}.")
         t.append((f"Coleta no dia {w_(when)}, em {o}, com destino a {d}." if when else f"Coleta em {o}, com destino a {d}."))
         if ft: t.append(f"{ft} pés.")
         if lbs: t.append(f"Peso total {lbs} libras" + (f", {com}." if com else "."))
         if rate: t.append(f"O valor é {rate} dólares.")
-        if covered: t.append("Esta carga já está coberta" + (f" pelo caminhão {truck}." if truck else "."))
         t.append(f"Vou transferir você para {who or 'um atendente'}. Por favor, aguarde." if connect else f"Para avisar {who or 'quem vai atender'} que você está ligando sobre esta carga, tecle 1. Para digitar outro número de ordem, tecle 2.")
     else:
         t = [f"Order {num}."]
+        if covered:
+            t.append("This load is already covered" + (f" by truck {truck}." if truck else "."))
+            t.append(f"Please hold while I connect you to {who or 'someone who can help'}." if connect else f"To let {who or 'the person who answers'} know you are calling about this load, press 1. To enter a different order number, press 2.")
+            return " ".join(t)
         if eq: t.append(f"This is for a {eq}.")
         t.append((f"It picks up {w_(when)}, in {o}, going to {d}." if when else f"It picks up in {o}, going to {d}."))
         if ft: t.append(f"{ft} feet.")
         if lbs: t.append(f"Total weight {lbs} pounds" + (f", {com}." if com else "."))
         if rate: t.append(f"The rate on this is {rate} dollars.")
-        if covered: t.append("This load is already covered" + (f" by truck {truck}." if truck else "."))
         t.append(f"Please hold while I connect you to {who or 'someone who can help'}." if connect else f"To let {who or 'the person who answers'} know you are calling about this load, press 1. To enter a different order number, press 2.")
     return " ".join(t)
 def order_thanks(who, lang="en"):
@@ -2667,6 +2694,8 @@ def _agi_modes(a, mode, args):
                             d, ms = dept_members(con, co, dnum["id"])
                             if d and ms:
                                 a.set("GS_DEPT", str(d["id"])); a.set("GS_DEPTNAME", dept_tag(d["name"])); a.set("GS_DIAL", dials(con, [m["sip_user"] for m in ms]))
+                                try: dept_ord_vars(a, co, d)
+                                except Exception as e_: sys.stderr.write("dept_ord_vars %r\n" % e_)
                             else: a.set("GS_DIAL", dials(con, [cust["sip_user"]]))   # nobody in the department: the main line
                             con.execute("UPDATE calls SET dept=? WHERE id=?", (dept_tag(dnum["name"]), cur.lastrowid))
                     elif co and co["main_user"] == cust["sip_user"] and co["status"] == "active":
@@ -2678,7 +2707,7 @@ def _agi_modes(a, mode, args):
                             g = greet_file(co["id"], "main"); a.set("GS_GREET", g if os.path.exists(g + ".wav") else "beep")
                             a.set("GS_IVRNOW", "" if ivj_.get("options") else "1")      # greeting only (Business Number): no waiting for a key, go straight on
                             hq_ = holdq_cfg(co)
-                            if hq_.get("ord") and ivj_.get("options"):                  # Ace Doran: "Thank you for calling … if you know the order number, enter it now … or wait for our menu"
+                            if False and hq_.get("ord") and ivj_.get("options"):        # (Dec 14: moved to the Dispatch line — the main menu stays a regular menu)
                                 try:
                                     f1_, f2_ = ivr_ord_greeting(co, ivj_, hq_)
                                     if f1_:
@@ -2749,6 +2778,8 @@ def _agi_modes(a, mode, args):
                     d, ms = dept_members(con, co, tg or 0)
                     if d and ms:
                         a.set("GS_DEPT", str(d["id"])); a.set("GS_DEPTNAME", dept_tag(d["name"]))
+                        try: dept_ord_vars(a, co, d)                  # Dispatch: "if you know the order number…" first
+                        except Exception as e_: sys.stderr.write("dept_ord_vars %r\n" % e_)
                         return "dial", dials(con, [m["sip_user"] for m in ms]), ms[0]["sip_user"]
                     typ, tg = "ext", None                 # empty department: the main line
                 exts = tg if isinstance(tg, list) else ([tg] if tg else [])
@@ -2761,7 +2792,7 @@ def _agi_modes(a, mode, args):
                 if not ms: return "invalid", "", ""
                 if typ == "vm": return "vm", "", ms[0]["sip_user"]
                 return "dial", dials(con, [m["sip_user"] for m in ms]), ms[0]["sip_user"]
-            a.set("GS_ORDOK", "0"); a.set("GS_ORDSAY", "")
+            a.set("GS_ORDOK", "0"); a.set("GS_ORDSAY", ""); a.set("GS_DEPTORD", "")
             okey = digits(key)
             if not co: act = ("invalid", "", "")
             elif len(okey) >= 6 and holdq_cfg(co).get("ord"):          # an order # typed at the menu (Ace Doran): read the load, then ring Dispatch
@@ -2773,7 +2804,7 @@ def _agi_modes(a, mode, args):
                 else:
                     dl = [d for d in dept_list(con, co["id"]) if "dispatch" in (d.get("name") or "").lower()]
                     act = resolve({"type": "dept", "target": dl[0]["id"]}) if dl else resolve(ivr.get("timeout") or {"type": "ext", "target": None})
-                    who = dl[0]["name"] if dl else ""
+                    who = dl[0]["name"] if dl else ""; a.set("GS_DEPTORD", "")   # already gave the order: don't ask again
                     os.makedirs(os.path.join(C["data_dir"], "hqord"), exist_ok=True)
                     callid = a.cmd("GET VARIABLE GS_CALLID").partition("(")[2].rstrip(")") or "0"
                     if callid.isdigit() and callid != "0":                 # if Dispatch is busy, the hold line already knows the order
@@ -2885,10 +2916,31 @@ def _agi_modes(a, mode, args):
                 a.set("GS_HQ", "1"); a.set("GS_HQID", str(cur_.lastrowid)); a.set("GS_HQMSG", intro if os.path.exists(intro + ".wav") else "beep")
                 a.set("GS_MOH", f"co{co['id']}" if moh_files(co["id"]) else "default"); a.set("GS_HQMV", str(int(h.get("mvol", -2))))
                 a.set("GS_HQOFFERF", greet_file(co["id"], "hq-offer")); a.set("GS_HQCBF", greet_file(co["id"], "hq-cb"))
-                if h.get("ord") and os.path.exists(greet_file(co["id"], "hq-ord") + ".wav") and not (callid and os.path.exists(mf_)):   # "if you know the order number…" (not asked twice)
+                dq_ = con.execute("SELECT name FROM departments WHERE id=?", (int(tgt[2:]),)).fetchone() if tgt.startswith("d:") else None
+                asked_ = a.cmd("GET VARIABLE GS_ORDASKED").partition("(")[2].rstrip(")") == "1"
+                if (h.get("ord") and dq_ and dept_is_dispatch(dq_["name"]) and not asked_ and os.path.exists(greet_file(co["id"], "hq-ord") + ".wav")
+                        and not (callid and os.path.exists(mf_))):   # Dispatch only, and never asked twice: "if you know the order number…"
                     a.set("GS_HQORD", "1"); a.set("GS_HQORDF", greet_file(co["id"], "hq-ord"))
                     a.set("GS_HQORDNF", greet_file(co["id"], "hq-ordnf")); a.set("GS_HQORDW", greet_file(co["id"], "hq-ordw"))
                 event(con, co["main_user"] or "", "hold", f"{tgt} waiting")
+            elif sub_ == "dorder":                   # hq dorder <dept id> <order #> → read the load (Dispatch line), then it rings Dispatch
+                a.set("GS_ORDOK", "0"); a.set("GS_ORDSAY", "")
+                dep = con.execute("SELECT * FROM departments WHERE id=?", (int(args[2]) if len(args) > 2 and (args[2] or "").isdigit() else 0,)).fetchone()
+                co = company(con, dep["company_id"]) if dep else None
+                if not co: return
+                h = holdq_cfg(co); lang = h.get("lang") if h.get("lang") in HQ_TXT else "en"
+                num = digits(args[3] if len(args) > 3 else "")[:12]
+                r = order_lookup(con, co, num) if num else {}; card = r.get("order") if r.get("found") else None
+                a.set("GS_ORDSAY", greet_file(co["id"], "hq-ordnf"))
+                if not card: event(con, co["main_user"] or "", "dispatch_order", f"{num} not found {r.get('error', '')}"[:200]); return
+                os.makedirs(os.path.join(C["data_dir"], "hqord"), exist_ok=True)
+                callid = a.cmd("GET VARIABLE GS_CALLID").partition("(")[2].rstrip(")") or "0"
+                if callid.isdigit() and callid != "0":             # if Dispatch is busy, the hold line already knows the order
+                    with open(os.path.join(C["data_dir"], "hqord", f"c{callid}.json"), "w") as f_: json.dump(card, f_)
+                f = hq_ord_file("d" + secrets.token_hex(4), "say")
+                if tts(order_speech(card, dep["name"], lang, connect=True), f, lang, co["voice"]):
+                    a.set("GS_ORDOK", "1"); a.set("GS_ORDSAY", f); a.set("GS_ORDNUM", card.get("order") or num)
+                event(con, co["main_user"] or "", "dispatch_order", f"{num} read to caller")
             elif sub_ in ("order", "orderok"):     # hq order <id> <order #> → read it out | hq orderok <id> → the caller pressed 1: tag the call
                 hid = int(args[2]) if len(args) > 2 and (args[2] or "").isdigit() else 0
                 a.set("GS_ORDOK", "0"); a.set("GS_ORDSAY", ""); a.set("GS_ORDTHX", "")

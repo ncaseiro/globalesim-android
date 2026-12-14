@@ -532,7 +532,8 @@ exten => s,1,GotoIf(\$["\${GS_ACT}" = "repeat"]?gs-ivr,s,menu)
  same => n(out),Set(CALLERID(num)=\${GS_CID})
  same => n,Dial(PJSIP/\${DIALPFX}\${GS_NUM}@carrier,40,U(gs-outans^\${GS_XCALL}^\${GS_XMAX}))
  same => n,Goto(gs-vm,s,1)
- same => n(dial),Gosub(gs-holdq,s,1(x\${GS_DEPT},\${GS_DIAL}))
+ same => n(dial),GosubIf(\$["\${GS_DEPTORD}" = "1"]?gs-ordask,s,1)
+ same => n,Gosub(gs-holdq,s,1(x\${GS_DEPT},\${GS_DIAL}))
  same => n,GotoIf(\$["\${GS_HQVM}" = "1"]?gs-vm,s,1)
  same => n,Gosub(gs-pushwait,s,1(GS_DIAL))
  same => n,Dial(\${GS_DIAL},25,L(\${GS_MAXMS})b(gs-qospre^s^1(\${GS_CALLID}^\${GS_DEPTNAME}))U(gs-ans^\${GS_CALLID}^\${GS_DEPT}))
@@ -597,8 +598,29 @@ exten => s,1,AGI(gs-agi.py,hq,start,\${ARG1},\${ARG2},\${GS_CALLID},\${CALLERID(
 exten => h,1,AGI(gs-agi.py,hq,gone,\${GS_HQID})
 
 ; A department's own direct number (e.g. the AI receptionist transfers here): everyone free in the department rings at once
+; Dispatch (its own number, or chosen in the menu), order lookup on: "You've reached Dispatch. If you know the order number …, or stay on the line."
+; The load is read back (covered loads: no details; Winchester loads: no rate), then it rings Dispatch as usual.
+[gs-ordask]
+exten => s,1,Answer()
+ same => n,ExecIf(\$["\${GS_ANS}" = ""]?Set(GS_ANS=\${EPOCH}))
+ same => n,Set(__GS_ORDASKED=1)
+ same => n,Set(GS_ORDTRY=0)
+ same => n(ask),Read(GS_ORDN,\${GS_DORDF},12,,1,6)
+ same => n,GotoIf(\$["\${GS_ORDN}" = ""]?out)
+ same => n,Set(GS_ORDTRY=\$[\${GS_ORDTRY} + 1])
+ same => n,ExecIf(\$["\${GS_IVRORDW}" != ""]?Playback(\${GS_IVRORDW}))
+ same => n,AGI(gs-agi.py,hq,dorder,\${GS_DEPT},\${GS_ORDN})
+ same => n,GotoIf(\$["\${GS_ORDOK}" != "1"]?nf)
+ same => n,Playback(\${GS_ORDSAY})
+ same => n,Set(__GS_ORDHDR=\${GS_ORDNUM})
+ same => n,Goto(out)
+ same => n(nf),ExecIf(\$["\${GS_ORDSAY}" != ""]?Playback(\${GS_ORDSAY}))
+ same => n,GotoIf(\$[\${GS_ORDTRY} < 2]?ask)
+ same => n(out),Return()
+
 [gs-dept]
-exten => s,1,Gosub(gs-holdq,s,1(x\${GS_DEPT},\${GS_DIAL}))
+exten => s,1,GosubIf(\$["\${GS_DEPTORD}" = "1"]?gs-ordask,s,1)
+ same => n,Gosub(gs-holdq,s,1(x\${GS_DEPT},\${GS_DIAL}))
  same => n,GotoIf(\$["\${GS_HQVM}" = "1"]?gs-vm,s,1)
  same => n,Gosub(gs-pushwait,s,1(GS_DIAL))
  same => n,Dial(\${GS_DIAL},25,L(\${GS_MAXMS})b(gs-qospre^s^1(\${GS_CALLID}^\${GS_DEPTNAME}))U(gs-ans^\${GS_CALLID}^\${GS_DEPT}))
