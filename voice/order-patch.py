@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hold line: "If you know the order number you're calling about, enter it now" (Ace Doran: Bennett TMS).
+"""Order lookup (Ace Doran: Bennett TMS) — main menu and hold line: "If you know the order number you're calling about, enter it now".
 Rewrites [gs-holdq] in /etc/asterisk/extensions.conf and adds the X-GS-Order header (the Office shows the order when it rings)."""
 import json, re, shutil, sqlite3, sys, time
 P = "/etc/asterisk/extensions.conf"
@@ -15,9 +15,29 @@ def turn_on(cid):
     con.execute("UPDATE companies SET holdq_json=? WHERE id=?", (json.dumps(h), cid)); con.commit()
     print(f"order lookup switched on for {r[0]}" + ("" if h.get("on") else " — NOTE: the hold line itself is OFF; turn it on in Office > Company settings"))
 
+MENU_GREET = (' same => n,Background(${GS_GREET})\n'
+              ' same => n,GotoIf($["${GS_IVRORD}" = ""]?ordskip)\n'
+              ' same => n,Background(${GS_IVRORD})\n'
+              ' same => n(ordskip),NoOp()\n')
+MENU_EXT = ('exten => _XXXXXX.,1,ExecIf($["${GS_IVRORDW}" != ""]?Playback(${GS_IVRORDW}))\n'
+            ' same => n,AGI(gs-agi.py,ivr,${GS_CO},${EXTEN})\n'
+            ' same => n,ExecIf($["${GS_ORDSAY}" != ""]?Playback(${GS_ORDSAY}))\n'
+            ' same => n,ExecIf($["${GS_ORDOK}" = "1"]?Set(__GS_ORDHDR=${GS_ORDNUM}))\n'
+            ' same => n,Goto(gs-ivr-act,s,1)\n')
+def menu_part(s):
+    """Main menu: "If you know the order number … enter it now, followed by the pound key" → read the load, ring Dispatch."""
+    if "GS_IVRORD" in s: return s, False
+    i = s.index("[gs-ivr]\n"); j = s.index(" same => n,Background(${GS_GREET})\n", i)
+    s = s[:j] + MENU_GREET + s[j + len(" same => n,Background(${GS_GREET})\n"):]
+    k = s.index("exten => t,1,", i)
+    return s[:k] + MENU_EXT + s[k:], True
+
 s = open(P).read()
 if "GS_HQORD" in s:
-    print("order lookup already installed")
+    s2, changed = menu_part(s)
+    if changed:
+        shutil.copy(P, P + ".bak-" + time.strftime("%Y%m%d%H%M%S")); open(P, "w").write(s2); print("order number added to the main menu")
+    else: print("order lookup already installed")
     if sys.argv[1:2] and sys.argv[1].isdigit(): turn_on(int(sys.argv[1]))
     sys.exit(0)
 NEW = """; Hold line: the person / department being called is busy → answer, hold music + the owner's announcements, ring through as soon as
@@ -89,6 +109,7 @@ if q and "X-GS-Order" not in s:
     i = s.index("[gs-qospre]"); j = s.index(" same => n,Return()\n", i)
     s = s[:j] + HDR + s[j:]
 else: print("note: [gs-qospre] not found — the Office won't get the order # header (everything else works)")
+s, _ = menu_part(s)
 open(P, "w").write(s)
-print("order lookup added to the hold line")
+print("order lookup added to the hold line and the main menu")
 if sys.argv[1:2] and sys.argv[1].isdigit(): turn_on(int(sys.argv[1]))
