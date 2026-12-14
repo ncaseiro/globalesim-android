@@ -2231,17 +2231,17 @@ def caller_greeting(who, lang="en", target="Dispatch"):
         hi = "Buenos días" if hr < 12 else ("Buenas tardes" if hr < 19 else "Buenas noches")
         t = [f"{hi}, {first}."]
         if o.get("order"): t.append(f"Veo que tiene la orden {' '.join(o['order'])}, de {pl(o.get('orig'))} a {pl(o.get('dest'))}. Para escuchar los datos de esta orden, oprima 1.")
-        t.append(f"Si llama por otra orden, marque el número seguido de la tecla de número. O permanezca en la línea para hablar con {target}.")
+        t.append((f"Si llama por otra orden, marque el número seguido de la tecla de número." if o.get("order") else "Si llama por una carga, marque el número de orden ahora, seguido de la tecla de número.") + f" O permanezca en la línea para hablar con {target}.")
     elif lang == "pt":
         hi = "Bom dia" if hr < 12 else ("Boa tarde" if hr < 19 else "Boa noite")
         t = [f"{hi}, {first}."]
         if o.get("order"): t.append(f"Vejo que você está na ordem {' '.join(o['order'])}, de {pl(o.get('orig'))} para {pl(o.get('dest'))}. Para ouvir os dados desta ordem, tecle 1.")
-        t.append(f"Se estiver ligando sobre outra ordem, digite o número seguido da tecla jogo da velha. Ou continue na linha para falar com {target}.")
+        t.append(("Se estiver ligando sobre outra ordem, digite o número seguido da tecla jogo da velha." if o.get("order") else "Se estiver ligando sobre uma carga, digite o número da ordem agora, seguido da tecla jogo da velha.") + f" Ou continue na linha para falar com {target}.")
     else:
         hi = "Good morning" if hr < 12 else ("Good afternoon" if hr < 18 else "Good evening")
         t = [f"{hi}, {first}." if first else f"{hi}."]
         if o.get("order"): t.append(f"I see you're on order {' '.join(o['order'])}, from {pl(o.get('orig'))}, to {pl(o.get('dest'))}. To hear the details of your order, press 1.")
-        t.append(f"If you're calling about a different order, enter the order number followed by the pound sign. Or stay on the line to be connected to {target}.")
+        t.append(("If you're calling about a different order, enter the order number followed by the pound sign." if o.get("order") else "If you're calling about a load, please enter the order number now, followed by the pound sign.") + f" Or stay on the line to be connected to {target}.")
     return " ".join(t)
 def dept_ord_vars(a, co, d, con=None):
     """Calls to the Dispatch department (its own number, or chosen in the menu): ask for the order number first (Ace Doran).
