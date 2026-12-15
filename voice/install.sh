@@ -646,8 +646,22 @@ exten => s,1,AGI(gs-agi.py,parkback,\${PARKER})
  same => n,Dial(\${GS_DIALS},30)
  same => n(vm),Goto(gs-vm,s,1)
 
+; Someone didn't answer (or is on Do not disturb): "Charles is not available. Let me connect you with Dispatch." → Dispatch
+; (everyone but them; hold line if they're all busy) → nobody → the person's own voicemail. Set by the phone for Ace Doran (GS_ROLL).
+[gs-roll]
+exten => s,1,Set(GS_ROLLED=1)
+ same => n,Answer()
+ same => n,ExecIf(\$["\${GS_ANS}" = ""]?Set(GS_ANS=\${EPOCH}))
+ same => n,ExecIf(\$["\${GS_ROLLMSG}" != ""]?Playback(\${GS_ROLLMSG}))
+ same => n,Set(GS_HQVM=)
+ same => n,Gosub(gs-holdq,s,1(x\${GS_ROLLDEPT},\${GS_ROLL}))
+ same => n,GotoIf(\$["\${GS_HQVM}" = "1"]?gs-vm,s,1)
+ same => n,Dial(\${GS_ROLL},20,L(\${GS_MAXMS})b(gs-qospre^s^1(\${GS_CALLID}^\${GS_ROLLTAG}))U(gs-ans^\${GS_CALLID}^\${GS_ROLLDEPT}))
+ same => n,Goto(gs-vm,s,1)
+
 [gs-vm]
-exten => s,1,GotoIf(\$["\${GS_VMUSER}" = ""]?none)
+exten => s,1,GotoIf(\$["\${GS_ROLL}" != "" & "\${GS_ROLLED}" != "1" & "\${GS_HQVM}" != "1"]?gs-roll,s,1)
+ same => n,GotoIf(\$["\${GS_VMUSER}" = ""]?none)
  same => n,Answer()
  same => n,ExecIf(\$["\${GS_ANS}" = ""]?Set(GS_ANS=\${EPOCH}))
  same => n,Set(GS_VMFILE=/var/lib/gsvoice/vm/\${GS_VMUSER}-\${EPOCH}-\${RAND(1000,9999)})

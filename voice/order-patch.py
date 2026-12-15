@@ -69,12 +69,33 @@ def direct_part(s):
     if DIRECT_NEW in s or s.count(DIRECT_OLD) != 1: return s, False
     return s.replace(DIRECT_OLD, DIRECT_NEW, 1), True
 
+ROLL = """; Someone didn't answer (or is on Do not disturb): "Charles is not available. Let me connect you with Dispatch." → Dispatch
+; (everyone but them; hold line if they're all busy) → nobody → the person's own voicemail. Set by the phone for Ace Doran (GS_ROLL).
+[gs-roll]
+exten => s,1,Set(GS_ROLLED=1)
+ same => n,Answer()
+ same => n,ExecIf($["${GS_ANS}" = ""]?Set(GS_ANS=${EPOCH}))
+ same => n,ExecIf($["${GS_ROLLMSG}" != ""]?Playback(${GS_ROLLMSG}))
+ same => n,Set(GS_HQVM=)
+ same => n,Gosub(gs-holdq,s,1(x${GS_ROLLDEPT},${GS_ROLL}))
+ same => n,GotoIf($["${GS_HQVM}" = "1"]?gs-vm,s,1)
+ same => n,Dial(${GS_ROLL},20,L(${GS_MAXMS})b(gs-qospre^s^1(${GS_CALLID}^${GS_ROLLTAG}))U(gs-ans^${GS_CALLID}^${GS_ROLLDEPT}))
+ same => n,Goto(gs-vm,s,1)
+
+"""
+VM_OLD = '[gs-vm]\nexten => s,1,GotoIf($["${GS_VMUSER}" = ""]?none)\n'
+VM_NEW = ('[gs-vm]\nexten => s,1,GotoIf($["${GS_ROLL}" != "" & "${GS_ROLLED}" != "1" & "${GS_HQVM}" != "1"]?gs-roll,s,1)\n'
+          ' same => n,GotoIf($["${GS_VMUSER}" = ""]?none)\n')
+def roll_part(s):
+    if "[gs-roll]" in s or VM_OLD not in s: return s, False
+    return s.replace(VM_OLD, ROLL + VM_NEW, 1), True
+
 s = open(P).read()
 if "GS_HQORD" in s:
-    s2, c1 = menu_part(s); s2, c2 = dispatch_part(s2); s2, c3 = direct_part(s2)
-    if c1 or c2 or c3:
+    s2, c1 = menu_part(s); s2, c2 = dispatch_part(s2); s2, c3 = direct_part(s2); s2, c4 = roll_part(s2)
+    if c1 or c2 or c3 or c4:
         shutil.copy(P, P + ".bak-" + time.strftime("%Y%m%d%H%M%S")); open(P, "w").write(s2)
-        print("order number question added to the direct numbers" if c3 else ("order number question added to the Dispatch line" if c2 else "order number added to the main menu"))
+        print("no-answer → Dispatch added" if c4 else "order number question added to the direct numbers" if c3 else ("order number question added to the Dispatch line" if c2 else "order number added to the main menu"))
     else: print("order lookup already installed")
     if sys.argv[1:2] and sys.argv[1].isdigit(): turn_on(int(sys.argv[1]))
     sys.exit(0)
@@ -147,7 +168,7 @@ if q and "X-GS-Order" not in s:
     i = s.index("[gs-qospre]"); j = s.index(" same => n,Return()\n", i)
     s = s[:j] + HDR + s[j:]
 else: print("note: [gs-qospre] not found — the Office won't get the order # header (everything else works)")
-s, _ = menu_part(s); s, _ = dispatch_part(s); s, _ = direct_part(s)
+s, _ = menu_part(s); s, _ = dispatch_part(s); s, _ = direct_part(s); s, _ = roll_part(s)
 open(P, "w").write(s)
 print("order lookup added to the hold line and the main menu")
 if sys.argv[1:2] and sys.argv[1].isdigit(): turn_on(int(sys.argv[1]))

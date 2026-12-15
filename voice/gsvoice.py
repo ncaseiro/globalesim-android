@@ -2249,6 +2249,26 @@ def dept_ord_vars(a, co, d, con=None):
     a.set("GS_DEPTORD", "")
     if not d or not dept_is_dispatch(d["name"]): return
     target_ord_vars(a, co, d["name"], con)
+def roll_vars(a, con, co, cust):
+    """Someone doesn't answer (or is on Do not disturb): before their voicemail, try Dispatch — everyone in it but them.
+    Nobody there either → their own voicemail (GS_VMUSER stays theirs). Ace Doran (order lookup on) only."""
+    a.set("GS_ROLL", "")
+    if not cust or not holdq_cfg(co).get("ord"): return
+    dl = [d for d in dept_list(con, co["id"]) if dept_is_dispatch(d.get("name"))]
+    if not dl: return
+    d, ms = dept_members(con, co, dl[0]["id"])
+    ms = [m for m in ms if m["sip_user"] != cust["sip_user"]]
+    if not d or not ms: return
+    import hashlib
+    h = holdq_cfg(co); lang = h.get("lang") if h.get("lang") in ("en", "es", "pt") else "en"
+    first = ((cust["display_name"] or "").split() or [""])[0].title() or "That person"
+    text = {"en": f"{first} is not available. Let me connect you with {d['name']}.",
+            "es": f"{first} no está disponible. Le comunico con {d['name']}.",
+            "pt": f"{first} não está disponível. Vou transferir você para {d['name']}."}[lang]
+    f = greet_file(co["id"], "roll-" + hashlib.md5((text + "|" + (co["voice"] or "")).encode()).hexdigest()[:10])
+    if not os.path.exists(f + ".wav"): tts(text, f, lang, co["voice"])
+    a.set("GS_ROLL", dials(con, [m["sip_user"] for m in ms])); a.set("GS_ROLLDEPT", str(d["id"]))
+    a.set("GS_ROLLTAG", dept_tag(d["name"]) + (f" for {first}" if first else "")); a.set("GS_ROLLMSG", f if os.path.exists(f + ".wav") else "")
 def person_ord_vars(a, con, co, cust):
     """Someone's own direct number (Charles, Doug, Ronald, Erica, Nelson): the same order question, then it rings them."""
     a.set("GS_DEPTORD", "")
@@ -2871,6 +2891,8 @@ def _agi_modes(a, mode, args):
                     if mode == "" and co and co["status"] == "active" and co["main_user"] != cust["sip_user"]:   # someone's direct number
                         try: person_ord_vars(a, con, co, cust)
                         except Exception as e_: sys.stderr.write("person_ord_vars %r\n" % e_)
+                        try: roll_vars(a, con, co, cust)                 # no answer → Dispatch → then their voicemail
+                        except Exception as e_: sys.stderr.write("roll_vars %r\n" % e_)
                     a.set("GS_MODE", mode)
             elif C["test_user"] and (not C["company_did"] or did == digits(C["company_did"]) or not did):
                 a.set("GS_OK", "1"); a.set("GS_USER", C["test_user"]); a.set("GS_DIALS", f"PJSIP/{C['test_user']}"); a.set("GS_CALLID", "0"); a.set("GS_MAXMS", str(4 * 3600 * 1000))
@@ -2931,6 +2953,9 @@ def _agi_modes(a, mode, args):
                     typ, tg = "ext", None                 # empty department: the main line
                 exts = tg if isinstance(tg, list) else ([tg] if tg else [])
                 ms = [con.execute("SELECT * FROM customers WHERE company_id=? AND ext=? AND status='active'", (co["id"], str(e))).fetchone() for e in exts]
+                if len(exts) == 1 and ms and ms[0] and ms[0]["sip_user"] != co["main_user"]:   # one person from the menu: no answer → Dispatch → their voicemail
+                    try: roll_vars(a, con, co, ms[0])
+                    except Exception as e_: sys.stderr.write("roll_vars %r\n" % e_)
                 ms = [m for m in ms if m]
                 if typ == "repeat": return "repeat", "", ""
                 if not ms:
@@ -2939,7 +2964,7 @@ def _agi_modes(a, mode, args):
                 if not ms: return "invalid", "", ""
                 if typ == "vm": return "vm", "", ms[0]["sip_user"]
                 return "dial", dials(con, [m["sip_user"] for m in ms]), ms[0]["sip_user"]
-            a.set("GS_ORDOK", "0"); a.set("GS_ORDSAY", ""); a.set("GS_DEPTORD", "")
+            a.set("GS_ORDOK", "0"); a.set("GS_ORDSAY", ""); a.set("GS_DEPTORD", ""); a.set("GS_ROLL", "")
             okey = digits(key)
             mkey_ = a.cmd("GET VARIABLE GS_MINEKEY").partition("(")[2].rstrip(")")
             callid_ = a.cmd("GET VARIABLE GS_CALLID").partition("(")[2].rstrip(")") or "0"
