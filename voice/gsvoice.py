@@ -2267,7 +2267,11 @@ def roll_vars(a, con, co, cust):
             "pt": f"{first} não está disponível. Vou transferir você para {d['name']}."}[lang]
     f = greet_file(co["id"], "roll-" + hashlib.md5((text + "|" + (co["voice"] or "")).encode()).hexdigest()[:10])
     if not os.path.exists(f + ".wav"): tts(text, f, lang, co["voice"])
-    a.set("GS_ROLL", dials(con, [m["sip_user"] for m in ms])); a.set("GS_ROLLDEPT", str(d["id"]))
+    global _DIALU
+    keep_ = list(_DIALU)                                  # dials() remembers who rings for the iPhone wake-up (GS_DIALU):
+    roll_ = dials(con, [m["sip_user"] for m in ms])        # the backup Dispatch list must NOT replace the person's own list
+    _DIALU = keep_                                        # (Dec 16 bug: direct calls rang Dispatch instead of the person)
+    a.set("GS_ROLL", roll_); a.set("GS_ROLLDEPT", str(d["id"]))
     a.set("GS_ROLLTAG", dept_tag(d["name"]) + (f" for {first}" if first else "")); a.set("GS_ROLLMSG", f if os.path.exists(f + ".wav") else "")
 def person_ord_vars(a, con, co, cust):
     """Someone's own direct number (Charles, Doug, Ronald, Erica, Nelson): the same order question, then it rings them."""
