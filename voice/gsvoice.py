@@ -327,16 +327,22 @@ def base_user(ep):
 _DIALU = []     # the lines the last dial string rings (an AGI run passes them on as GS_DIALU for the iPhone wake-up)
 
 def dials(con, users):
-    """Dial string ringing each line's phone app and, if signed in, its computer browser too."""
+    """Dial string ringing each line's phone app and, if signed in, its computer browser too.
+    Business lines (a company's extensions): the desk phone and the computer ring at once; the phone app joins
+    C["app_delay"] seconds later through [gs-appdelay] (only if nobody has picked up), and not at all after hours."""
     global _DIALU
     _DIALU = list(users)
     out = []
     for u in users:
-        out.append(f"PJSIP/{u}")
-        r = con.execute("SELECT web_exp, desk_pass FROM customers WHERE sip_user=?", (u,)).fetchone()
+        r = con.execute("SELECT web_exp, desk_pass, company_id FROM customers WHERE sip_user=?", (u,)).fetchone()
+        co = company(con, r["company_id"]) if r and r["company_id"] else None
+        if co and int(C.get("app_delay", 10)) > 0:
+            if not ext_closed(co): out.append(f"Local/{u}@gs-appdelay/n")
+        else:
+            out.append(f"PJSIP/{u}")
         if r and r["web_exp"] and r["web_exp"] > iso(now()): out.append(f"PJSIP/{u}-web")
         if r and r["desk_pass"]: out.append(f"PJSIP/{u}-desk")
-    return "&".join(out)
+    return "&".join(out) or "PJSIP/gs-nobody"          # nothing may ring (after hours, app only): Dial just moves on
 
 def company_usage(con, co, t=None):
     """One shared pool: every extension's included minutes + the company's packs, used by everyone."""
@@ -628,7 +634,7 @@ def dept_members(con, co, dept_id, free_first=True):
     d = con.execute("SELECT * FROM departments WHERE id=? AND company_id=?", (int(dept_id), co["id"])).fetchone()
     if not d: return None, []
     ms = [con.execute("SELECT * FROM customers WHERE company_id=? AND ext=? AND status='active'", (co["id"], str(e))).fetchone() for e in json.loads(d["exts"] or "[]")]
-    ms = [m for m in ms if m]
+    ms = [m for m in ms if m and not m["dnd"]]         # Do not disturb: not rung for the department either
     if free_first:
         busy = presence()["busy"]; free = [m for m in ms if m["sip_user"] not in busy]
         if free: ms = free
@@ -712,6 +718,36 @@ def call_push_payload(caller, callid, title="Incoming call", tail="tap to answer
                     "interruption-level": "time-sensitive", "thread-id": "calls"},
             "url": "globalesim://phone", "call": str(callid)}
 
+def appwake_main(a, args):
+    u = args[1] if len(args) > 1 else ""
+    a.set("GS_APPDIAL", "")
+    with db() as con:
+        c = con.execute("SELECT * FROM customers WHERE sip_user=? AND status='active'", (u,)).fetchone()
+        if not c or c["dnd"]: return
+        co = company(con, c["company_id"]) if c["company_id"] else None
+        if co and ext_closed(co): return                 # after hours: the app doesn't ring (calls out still work)
+        tok, plat = (c["push_token"] or ""), (c["push_platform"] or "ios")
+    legs = [f"PJSIP/{u}"]                               # the Android app (always connected)
+    if tok and apns_ready():                            # an iPhone: wake it now, ring it once it has signed in
+        t0 = time.time()
+        callid = a.cmd("GET VARIABLE GS_CALLID").partition("(")[2].rstrip(")") or "0"
+        caller = a.cmd("GET VARIABLE CALLERID(num)").partition("(")[2].rstrip(")")
+        res = apns_send_many([(tok, call_push_payload(caller, callid), f"call-{u}-{int(t0)}", plat)])
+        if res.get(tok) == 200:
+            while time.time() - t0 < 10:
+                cl = a.cmd(f"GET FULL VARIABLE ${{PJSIP_AOR({u}-web,contact)}}").partition("(")[2].rstrip(")")
+                fresh = []
+                for x in [y for y in cl.split(",") if y]:
+                    ex = a.cmd(f"GET FULL VARIABLE ${{PJSIP_CONTACT({x},expiration_time)}}").partition("(")[2].rstrip(")")
+                    if ex.isdigit() and int(ex) - 300 >= t0 - 3:
+                        uri = a.cmd(f"GET FULL VARIABLE ${{PJSIP_CONTACT({x},uri)}}").partition("(")[2].rstrip(")")
+                        if uri: fresh.append(f"PJSIP/{u}-web/{uri}")      # only the iPhone, not the computer again
+                if fresh: legs += fresh; break
+                time.sleep(0.5)
+        elif res.get(tok) in (400, 410):
+            with db() as con: con.execute("UPDATE customers SET push_token=NULL WHERE sip_user=?", (u,)); con.commit()
+    a.set("GS_APPDIAL", "&".join(legs))
+
 def pushwait_main(a, args):
     """Before a ring: wake the iPhone apps of the lines about to ring, wait (≤ 14 s) until one of them has signed in again,
     then set the dial string again so it includes them.  Lines without an iPhone: nothing happens, no delay."""
@@ -722,6 +758,7 @@ def pushwait_main(a, args):
     if not users or not apns_ready(): return
     with db() as con:
         rows = con.execute(f"SELECT sip_user, push_token, push_platform FROM customers WHERE status='active' AND push_token IS NOT NULL AND push_token<>'' AND sip_user IN ({','.join('?' * len(users))})", users).fetchall()
+        if int(C.get("app_delay", 10)) > 0: rows = [r for r in rows if not con.execute("SELECT company_id FROM customers WHERE sip_user=?", (r["sip_user"],)).fetchone()["company_id"]]
     if not rows: return
     a.cmd("EXEC Ringing")
     t0 = time.time()
@@ -2743,6 +2780,10 @@ def free_api(con, method, p, q, body):
 def agi_main(args):
     a = Agi()
     mode = args[0] if args else ""
+    if mode == "appwake":                 # appwake <line> — [gs-appdelay], after the delay: what to ring for the phone app
+        try: appwake_main(a, args)
+        except Exception as e: sys.stderr.write(f"appwake: {e}\n"); a.set("GS_APPDIAL", "")
+        return
     if mode == "pushwait":
         try: pushwait_main(a, args)
         except Exception as e: sys.stderr.write(f"pushwait: {e}\n")
@@ -3076,7 +3117,8 @@ def _agi_modes(a, mode, args):
             if sub_ == "start":
                 dept, dstr = (args[2] if len(args) > 2 else "").lstrip("x"), (args[3] if len(args) > 3 else "")   # dept is passed as "x<id>" (never an empty argument)
                 callid = int(args[4]) if len(args) > 4 and (args[4] or "").isdigit() else 0
-                users = sorted({base_user(x.split("/", 1)[1]) for x in dstr.split("&") if x.startswith("PJSIP/") and "@" not in x})
+                users = sorted({base_user(x.split("/", 1)[1]) for x in dstr.split("&") if x.startswith("PJSIP/") and "@" not in x and x != "PJSIP/gs-nobody"}
+                               | {m.group(1) for m in re.finditer(r"Local/([A-Za-z0-9_]+)@gs-appdelay", dstr)})   # the app's delayed leg counts too
                 if not users: return
                 first = con.execute("SELECT * FROM customers WHERE sip_user=?", (users[0],)).fetchone()
                 co = co_of(con, first) if first else None
