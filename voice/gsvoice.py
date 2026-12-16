@@ -2822,7 +2822,10 @@ def _agi_modes(a, mode, args):
                     set_setting(con, "watch_hit_" + pn, str(time.time())); con.commit(); a.set("GS_PROBE", "1"); return
             did = (C.get("did_alias") or {}).get(did, did)   # a backup-carrier (Sinch) number that rings like one of our numbers
             cust = con.execute("SELECT * FROM customers WHERE did=? AND status='active'", (did,)).fetchone()
-            if not cust and did: cust = con.execute("SELECT * FROM customers WHERE did2=? AND status='active'", (did,)).fetchone()   # second (Mexican…) number
+            via2 = False
+            if not cust and did:
+                cust = con.execute("SELECT * FROM customers WHERE did2=? AND status='active'", (did,)).fetchone()   # second (Mexican…) number
+                via2 = bool(cust)      # the owner's own second number rings them directly, not the company menu
             dnum = None
             if not cust and did:                  # a department's own direct number: billed to the company's main line
                 dnum = con.execute("SELECT * FROM departments WHERE did=?", (did,)).fetchone()
@@ -2859,7 +2862,7 @@ def _agi_modes(a, mode, args):
                                 except Exception as e_: sys.stderr.write("dept_ord_vars %r\n" % e_)
                             else: a.set("GS_DIAL", dials(con, [cust["sip_user"]]))   # nobody in the department: the main line
                             con.execute("UPDATE calls SET dept=? WHERE id=?", (dept_tag(dnum["name"]), cur.lastrowid))
-                    elif co and co["main_user"] == cust["sip_user"] and co["status"] == "active":
+                    elif co and co["main_user"] == cust["sip_user"] and co["status"] == "active" and not via2:
                         if biz_closed(co):
                             mode = "closed"
                             g = greet_file(co["id"], "closed"); a.set("GS_GREET", g if os.path.exists(g + ".wav") else "")
@@ -2888,7 +2891,7 @@ def _agi_modes(a, mode, args):
                         a.set("GS_GREET", g if os.path.exists(g + ".wav") else "vm-nobodyavail")
                         a.set("GS_VMUSER", cust["sip_user"]); a.set("GS_CO", str(co["id"]))
                         event(con, cust["sip_user"], "after_hours", caller)
-                    if mode == "" and co and co["status"] == "active" and co["main_user"] != cust["sip_user"]:   # someone's direct number
+                    if mode == "" and co and co["status"] == "active" and (co["main_user"] != cust["sip_user"] or via2):   # someone's direct number
                         try: person_ord_vars(a, con, co, cust)
                         except Exception as e_: sys.stderr.write("person_ord_vars %r\n" % e_)
                         try: roll_vars(a, con, co, cust)                 # no answer → Dispatch → then their voicemail
