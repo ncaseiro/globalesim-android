@@ -2891,7 +2891,7 @@ def _agi_modes(a, mode, args):
                         a.set("GS_GREET", g if os.path.exists(g + ".wav") else "vm-nobodyavail")
                         a.set("GS_VMUSER", cust["sip_user"]); a.set("GS_CO", str(co["id"]))
                         event(con, cust["sip_user"], "after_hours", caller)
-                    if mode == "" and co and co["status"] == "active" and (co["main_user"] != cust["sip_user"] or via2):   # someone's direct number
+                    if C.get("direct_extras") and mode == "" and co and co["status"] == "active" and (co["main_user"] != cust["sip_user"] or via2):   # someone's direct number (off: Dec 16)
                         try: person_ord_vars(a, con, co, cust)
                         except Exception as e_: sys.stderr.write("person_ord_vars %r\n" % e_)
                         try: roll_vars(a, con, co, cust)                 # no answer → Dispatch → then their voicemail
@@ -2956,7 +2956,7 @@ def _agi_modes(a, mode, args):
                     typ, tg = "ext", None                 # empty department: the main line
                 exts = tg if isinstance(tg, list) else ([tg] if tg else [])
                 ms = [con.execute("SELECT * FROM customers WHERE company_id=? AND ext=? AND status='active'", (co["id"], str(e))).fetchone() for e in exts]
-                if len(exts) == 1 and ms and ms[0] and ms[0]["sip_user"] != co["main_user"]:   # one person from the menu: no answer → Dispatch → their voicemail
+                if C.get("direct_extras") and len(exts) == 1 and ms and ms[0] and ms[0]["sip_user"] != co["main_user"]:   # (off: Dec 16) no answer → Dispatch
                     try: roll_vars(a, con, co, ms[0])
                     except Exception as e_: sys.stderr.write("roll_vars %r\n" % e_)
                 ms = [m for m in ms if m]
