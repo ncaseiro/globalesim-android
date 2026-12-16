@@ -91,11 +91,15 @@ object VoiceManager {
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove("login").apply()
         core?.let { c ->
             c.currentCall?.terminate()
+            // sign out = tell the phone server right away (REGISTER expires 0), so calls stop ringing this phone at once
+            c.accountList.forEach { acc -> acc.params.clone().let { p -> p.isRegisterEnabled = false; acc.params = p } }
+            c.iterate()
             c.accountList.forEach { c.removeAccount(it) }
             c.clearAllAuthInfo()
         }
         regState = "none"; emit(snapshot())
-        Ringer.stop(); CallNotif.cancelIncoming(app); VoiceService.stop(app); BootLineService.stop(app)
+        Ringer.stop(); CallNotif.cancelIncoming(app)
+        main.postDelayed({ VoiceService.stop(app); BootLineService.stop(app) }, 1500)
     }
 
     private fun applyLogin(o: JSONObject) {
