@@ -2598,6 +2598,17 @@ def ivr_ord_greeting(co, ivj, h):
     return f1, (rest_f if rest_f and os.path.exists(rest_f + ".wav") else "")
 # ---------------------------------------------------------------- AI call insights (record → Telnyx speech-to-text → summary)
 REC_DIR = lambda: os.path.join(C["data_dir"], "rec")
+# Area codes of the states where everyone on a call must agree to recording: outgoing calls to these are never recorded
+# (CA, CT, DE, FL, IL, MD, MA, MI, MT, NV, NH, PA, WA)
+ALL_PARTY_AREAS = set("""209 213 279 310 323 341 350 357 369 408 415 424 442 510 530 559 562 619 626 628 650 657 661 669 707 714 738 747 760 805 818 820 831 837 840 858 909 916 925 949 951
+203 475 860 959  302  239 305 321 324 352 386 407 448 561 645 656 689 727 728 754 772 786 813 850 863 904 941 954
+217 224 309 312 331 447 464 618 630 708 730 773 779 815 847 861 872  227 240 301 410 443 667  339 351 413 508 617 774 781 857 978
+231 248 269 313 517 586 616 679 734 810 906 947 989  406  702 725 775  603  215 223 267 272 412 445 484 570 582 610 717 724 814 835 878
+206 253 360 425 509 564""".split())
+def all_party_area(dest):
+    d = digits(dest)
+    if len(d) == 11 and d[0] == "1": d = d[1:]
+    return len(d) != 10 or d[:3] in ALL_PARTY_AREAS        # not a normal US/Canada number → don't record either
 REC_TXT = {"en": "This call may be recorded for quality and training.", "es": "Esta llamada puede ser grabada para fines de calidad y capacitación.",
            "pt": "Esta chamada pode ser gravada para fins de qualidade e treinamento."}
 def rec_notice(co):
@@ -2945,11 +2956,8 @@ def _agi_modes(a, mode, args):
                 a.set("GS_CALLID", str(cur.lastrowid)); a.set("GS_CID", "+" + cid_num); a.set("GS_MAXMS", str(int(maxsec * 1000)))
                 a.set("GS_CO", f"co{co['id']}" if co else ""); a.set("GS_COMAX", str(max(2, len(co_members(con, co["id"], True)))) if co else "0")
                 a.set("GS_GMAX", str(C["guard"]["concurrent"])); a.set("GS_MAXSEC", str(max(60, int(maxsec))))
-                if co and holdq_cfg(co).get("rec") and holdq_cfg(co).get("recout", True):   # AI call insights on outgoing calls
-                    try:
-                        rm = rec_notice(co)
-                        if rm: a.set("__GS_RECOUT", rm)
-                    except Exception as e_: sys.stderr.write("recout %r\n" % e_)
+                if co and holdq_cfg(co).get("rec") and holdq_cfg(co).get("recout", True) and not all_party_area(dest):
+                    a.set("__GS_RECOUT", "1")             # AI call insights on outgoing calls (no notice; never to all-party-consent states)
             else:
                 event(con, user, "blocked_out", f"{reason} {dest}")
         elif mode in ("e911", "e933"):    # e911|e933 <endpoint>  — 911 call, or the 933 address read-back test
