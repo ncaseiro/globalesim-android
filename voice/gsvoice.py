@@ -109,6 +109,10 @@ def db():
         started_at TEXT, billsec INTEGER, minutes INTEGER DEFAULT 0, result TEXT);
     CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, sip_user TEXT, ts TEXT, kind TEXT, detail TEXT);
     CREATE INDEX IF NOT EXISTS calls_user_time ON calls(sip_user, started_at);
+    CREATE TABLE IF NOT EXISTS call_insights (call_id INTEGER PRIMARY KEY, company_id INTEGER, started_at TEXT, caller TEXT, line TEXT,
+        answered_by TEXT, dept TEXT, secs INTEGER, transcript TEXT, summary TEXT, topic TEXT, mood TEXT, follow_up INTEGER DEFAULT 0,
+        follow_note TEXT, order_no TEXT, caller_name TEXT, caller_role TEXT, done_at TEXT);
+    CREATE INDEX IF NOT EXISTS insights_co ON call_insights(company_id, started_at);
     CREATE TABLE IF NOT EXISTS texts (id INTEGER PRIMARY KEY, sip_user TEXT, did TEXT, peer TEXT, body TEXT, media INTEGER DEFAULT 0,
         received_at TEXT, delivered INTEGER DEFAULT 0, tries INTEGER DEFAULT 0, tx_id TEXT UNIQUE);
     CREATE INDEX IF NOT EXISTS texts_user ON texts(sip_user, id);
@@ -2226,7 +2230,7 @@ class Agi:
         self.cmd(f'SET VARIABLE {k} "{v}"')
 
 # ---------------------------------------------------------------- hold line: a busy person/department → the caller waits with music, then rings through
-HQ_DEFAULT = {"on": False, "every": 45, "offer": 120, "max": 900, "lang": "en", "ann": [], "mvol": -2, "ord": False}   # ord: "enter your order number" (Bennett TMS)   # mvol: music volume (0 normal, -2 a little lower … -4)
+HQ_DEFAULT = {"on": False, "every": 45, "offer": 120, "max": 900, "lang": "en", "ann": [], "mvol": -2, "ord": False, "rec": False}   # rec: record answered calls → AI call insights   # ord: "enter your order number" (Bennett TMS)   # mvol: music volume (0 normal, -2 a little lower … -4)
 def holdq_cfg(co):
     try: h = json.loads((co["holdq_json"] if "holdq_json" in co.keys() else None) or "{}")
     except ValueError: h = {}
@@ -2591,6 +2595,131 @@ def ivr_ord_greeting(co, ivj, h):
     f1 = greet_file(co["id"], "ivr-ord-" + hashlib.md5((first + "|" + (co["voice"] or "") + lang).encode()).hexdigest()[:10])
     if not os.path.exists(f1 + ".wav") and not tts(first, f1, lang, co["voice"]): return "", ""
     return f1, (rest_f if rest_f and os.path.exists(rest_f + ".wav") else "")
+# ---------------------------------------------------------------- AI call insights (record → Telnyx speech-to-text → summary)
+REC_DIR = lambda: os.path.join(C["data_dir"], "rec")
+REC_TXT = {"en": "This call may be recorded for quality and training.", "es": "Esta llamada puede ser grabada para fines de calidad y capacitación.",
+           "pt": "Esta chamada pode ser gravada para fins de qualidade e treinamento."}
+def rec_notice(co):
+    h = holdq_cfg(co); lang = h.get("lang") if h.get("lang") in REC_TXT else "en"
+    f = greet_file(co["id"], "rec-" + lang)
+    if not os.path.exists(f + ".wav") and not tts(REC_TXT[lang], f, lang, co["voice"]): return ""
+    os.makedirs(REC_DIR(), exist_ok=True)
+    return f
+INSIGHT_TOPICS = ["load status / ETA", "new load / booking", "pickup or delivery problem", "paperwork / BOL", "pay / settlement",
+                  "rate question", "carrier setup", "breakdown / emergency", "sales / customer", "other"]
+def ai_transcribe(path):
+    """Telnyx speech-to-text (OpenAI-compatible) → text."""
+    b = "gs" + secrets.token_hex(8)
+    body = (f"--{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{C.get('stt_model', 'openai/whisper-large-v3-turbo')}\r\n"
+            f"--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"call.wav\"\r\nContent-Type: audio/wav\r\n\r\n").encode() + open(path, "rb").read() + f"\r\n--{b}--\r\n".encode()
+    req = urllib.request.Request("https://api.telnyx.com/v2/ai/audio/transcriptions", data=body, method="POST",
+                                 headers={"Authorization": "Bearer " + C["telnyx_api_key"], "Content-Type": f"multipart/form-data; boundary={b}"})
+    return (json.loads(urllib.request.urlopen(req, timeout=180).read() or b"{}").get("text") or "").strip()
+def ai_chat(system, user):
+    """Telnyx chat completions (OpenAI-compatible); tries the configured model, then a couple of fallbacks."""
+    models = [m for m in [C.get("ai_model"), "zai-org/GLM-5.2", "meta-llama/Meta-Llama-3.1-70B-Instruct", "meta-llama/Meta-Llama-3.1-8B-Instruct"] if m]
+    last = None
+    for m in models:
+        try:
+            req = urllib.request.Request("https://api.telnyx.com/v2/ai/chat/completions", method="POST",
+                data=json.dumps({"model": m, "temperature": 0, "max_tokens": 700, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}).encode(),
+                headers={"Authorization": "Bearer " + C["telnyx_api_key"], "Content-Type": "application/json"})
+            j = json.loads(urllib.request.urlopen(req, timeout=120).read())
+            return (j["choices"][0]["message"].get("content") or "").strip()
+        except Exception as e: last = e
+    raise RuntimeError(f"AI not answering: {last}")
+def insight_of(transcript, ctx):
+    sysmsg = ("You review phone calls for a trucking company's dispatch and brokerage office (Ace Doran). "
+              "Answer ONLY with a JSON object, no other text, with these keys: "
+              '"summary" (1-2 short sentences: who called, what they needed, how it ended), '
+              f'"topic" (one of: {", ".join(INSIGHT_TOPICS)}), "mood" ("happy", "neutral" or "upset"), '
+              '"follow_up" (true if someone at the office still has to do something or call back), "follow_note" (what, or ""), '
+              '"order_no" (an order / load number mentioned, digits only, or ""), "caller_name" (or ""), '
+              '"caller_role" ("driver", "carrier", "broker", "shipper", "customer" or "other"). Never invent facts that are not in the call.')
+    out = ai_chat(sysmsg, f"Call details: {ctx}\n\nTranscript:\n{transcript[:12000]}")
+    m = re.search(r"\{.*\}", out, re.S)
+    j = json.loads(m.group(0)) if m else {}
+    t = str(j.get("topic") or "other").lower()
+    return {"summary": str(j.get("summary") or "")[:600], "topic": t if t in INSIGHT_TOPICS else "other",
+            "mood": str(j.get("mood") or "neutral").lower() if str(j.get("mood") or "").lower() in ("happy", "neutral", "upset") else "neutral",
+            "follow_up": 1 if j.get("follow_up") in (True, "true", "yes", 1) else 0, "follow_note": str(j.get("follow_note") or "")[:300],
+            "order_no": digits(str(j.get("order_no") or ""))[:12], "caller_name": str(j.get("caller_name") or "")[:80],
+            "caller_role": str(j.get("caller_role") or "other").lower()[:20]}
+def insights_run(limit=20, quiet=False):
+    """Cron (every 5 min): each finished recording → transcript + summary row in call_insights, then the audio is deleted."""
+    d = REC_DIR()
+    if not os.path.isdir(d) or not C.get("telnyx_api_key"): return 0
+    n = 0
+    for f in sorted(glob.glob(os.path.join(d, "c*.wav")), key=os.path.getmtime)[:limit]:
+        if time.time() - os.path.getmtime(f) < 90: continue            # still being written (call in progress)
+        m = re.match(r"c(\d+)-", os.path.basename(f))
+        cid = int(m.group(1)) if m else 0
+        secs = max(0, (os.path.getsize(f) - 44) // 16000)
+        try:
+            with db() as con:
+                call = con.execute("SELECT * FROM calls WHERE id=?", (cid,)).fetchone()
+                cu = con.execute("SELECT * FROM customers WHERE sip_user=?", (call["sip_user"],)).fetchone() if call else None
+                if not call or not cu or not cu["company_id"] or secs < 12:
+                    os.remove(f); continue                                   # too short to say anything / unknown call
+                names = {r["sip_user"]: r["display_name"] for r in con.execute("SELECT sip_user, display_name FROM customers WHERE company_id=?", (cu["company_id"],))}
+            text = ai_transcribe(f)
+            ctx = f"caller {call['peer']}, called {names.get(call['sip_user'], '')}{' / ' + call['dept'] if 'dept' in call.keys() and call['dept'] else ''}, answered by {names.get(call['answered_by'] if 'answered_by' in call.keys() else '', '')}, {secs} seconds"
+            ins = insight_of(text, ctx) if len(text) > 30 else {"summary": "(too little talk to summarize)", "topic": "other", "mood": "neutral", "follow_up": 0, "follow_note": "", "order_no": "", "caller_name": "", "caller_role": "other"}
+            with db() as con:
+                prev = con.execute("SELECT transcript, secs FROM call_insights WHERE call_id=?", (cid,)).fetchone()
+                if prev:                                                     # a transferred call: two recordings — keep them together
+                    text = (prev["transcript"] or "") + "\n--- (transferred) ---\n" + text; secs += prev["secs"] or 0
+                con.execute("""INSERT OR REPLACE INTO call_insights (call_id, company_id, started_at, caller, line, answered_by, dept, secs, transcript, summary, topic, mood,
+                               follow_up, follow_note, order_no, caller_name, caller_role, done_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (cid, cu["company_id"], call["started_at"], call["peer"], call["sip_user"], call["answered_by"] if "answered_by" in call.keys() else "",
+                             call["dept"] if "dept" in call.keys() else "", secs, text, ins["summary"], ins["topic"], ins["mood"], ins["follow_up"], ins["follow_note"],
+                             ins["order_no"], ins["caller_name"], ins["caller_role"], iso(now())))
+                con.commit()
+            os.remove(f); n += 1
+        except Exception as e:
+            sys.stderr.write(f"insights {f}: {e}\n")
+            if time.time() - os.path.getmtime(f) > 3 * 86400:
+                try: os.remove(f)                                          # give up on a recording after 3 days
+                except OSError: pass
+    with db() as con:                                                    # transcripts kept 90 days
+        con.execute("DELETE FROM call_insights WHERE started_at < ?", (iso(now() - dt.timedelta(days=90)),)); con.commit()
+    if not quiet: print(f"insights: {n} calls summarized")
+    return n
+def insights_json(con, co, days=7):
+    since = iso(now() - dt.timedelta(days=max(1, min(90, int(days)))))
+    ms = {r["sip_user"]: r for r in con.execute("SELECT * FROM customers WHERE company_id=?", (co["id"],))}
+    calls = [r for r in con.execute(f"SELECT * FROM calls WHERE started_at>=? AND sip_user IN ({','.join('?' * len(ms))}) ORDER BY id", (since, *ms)).fetchall()] if ms else []
+    inc = [c for c in calls if c["direction"] == "in"]
+    ans = [c for c in inc if (c["answered_by"] if "answered_by" in c.keys() else "") or c["result"] == "answered"]
+    outs = [c for c in calls if c["direction"] == "out"]
+    missed = [c for c in inc if c not in ans]
+    callback = lambda c: any(o["peer"] == c["peer"] and o["started_at"] >= c["started_at"] for o in outs) or any(x["peer"] == c["peer"] and x["started_at"] > c["started_at"] and x in ans for x in inc)
+    unret = [c for c in missed if c["peer"] and not callback(c)]
+    hours = {}
+    for c in inc:
+        try: hr = (dt.datetime.strptime(c["started_at"][:19], "%Y-%m-%d %H:%M:%S") - dt.timedelta(hours=6)).hour
+        except ValueError: continue
+        hours[hr] = hours.get(hr, 0) + 1
+    rep_ = {}
+    for c in inc: rep_[c["peer"]] = rep_.get(c["peer"], 0) + 1
+    per = {}
+    for c in ans:
+        w = (c["answered_by"] if "answered_by" in c.keys() else "") or c["sip_user"]
+        per[w] = per.get(w, 0) + 1
+    nm = lambda u: (ms[u]["display_name"] if u in ms else u) or u
+    items = [dict(r) for r in con.execute("SELECT call_id, started_at, caller, line, answered_by, dept, secs, summary, topic, mood, follow_up, follow_note, order_no, caller_name, caller_role FROM call_insights WHERE company_id=? AND started_at>=? ORDER BY started_at DESC LIMIT 300", (co["id"], since))]
+    for it in items: it["line_name"] = nm(it["line"]); it["answered_name"] = nm(it["answered_by"]) if it["answered_by"] else ""
+    topics = {}
+    for it in items: topics[it["topic"]] = topics.get(it["topic"], 0) + 1
+    return {"days": int(days), "on": bool(holdq_cfg(co).get("rec")),
+            "calls_in": len(inc), "answered": len(ans), "missed": len(missed), "calls_out": len(outs),
+            "unreturned": [{"caller": c["peer"], "at": c["started_at"], "line": nm(c["sip_user"])} for c in unret[-50:]][::-1],
+            "by_person": sorted([{"name": nm(u), "answered": n} for u, n in per.items()], key=lambda x: -x["answered"]),
+            "hours": [{"hour": h, "calls": hours.get(h, 0)} for h in range(5, 21)],
+            "repeat": sorted([{"caller": p, "calls": n} for p, n in rep_.items() if p and n >= 3], key=lambda x: -x["calls"])[:15],
+            "topics": sorted([{"topic": t, "calls": n} for t, n in topics.items()], key=lambda x: -x["calls"]),
+            "upset": sum(1 for it in items if it["mood"] == "upset"), "follow_ups": sum(1 for it in items if it["follow_up"]),
+            "summarized": len(items), "items": items}
 def is_winchester(card): return any("winchester" in (card.get(k) or "").lower() for k in ("orig", "dest"))
 def hq_ord_file(hid, kind): return os.path.join(C["data_dir"], "hqord", (f"h{int(hid)}" if str(hid).isdigit() else str(hid)) + f"-{kind}")
 def hq_ord_clean(hid):
@@ -2942,6 +3071,11 @@ def _agi_modes(a, mode, args):
                         try: roll_vars(a, con, co, cust)                 # no answer → Dispatch → then their voicemail
                         except Exception as e_: sys.stderr.write("roll_vars %r\n" % e_)
                     a.set("GS_MODE", mode)
+                    if co and mode != "closed" and holdq_cfg(co).get("rec"):      # AI call insights: tell the caller, record once answered
+                        try:
+                            rm = rec_notice(co)
+                            if rm: a.set("__GS_REC", "1"); a.set("GS_RECMSG", rm)
+                        except Exception as e_: sys.stderr.write("rec %r\n" % e_)
             elif C["test_user"] and (not C["company_did"] or did == digits(C["company_did"]) or not did):
                 a.set("GS_OK", "1"); a.set("GS_USER", C["test_user"]); a.set("GS_DIALS", f"PJSIP/{C['test_user']}"); a.set("GS_CALLID", "0"); a.set("GS_MAXMS", str(4 * 3600 * 1000))
             else:
@@ -3797,7 +3931,8 @@ def api_route(method, path, q, body):
                      "max": max(120, min(3600, int(body.get("max") or 900))), "lang": str(body.get("lang") or old.get("lang") or "en")[:5],
                      "ann": [str(x).strip()[:400] for x in (body.get("ann") or []) if str(x).strip()][:5],
                      "mvol": int(body["mvol"]) if str(body.get("mvol", "")).lstrip("-").isdigit() and int(body["mvol"]) in (0, -2, -3, -4) else old.get("mvol", -2),
-                     "ord": bool(body["ord"]) if "ord" in body else bool(old.get("ord"))}
+                     "ord": bool(body["ord"]) if "ord" in body else bool(old.get("ord")),
+                     "rec": bool(body["rec"]) if "rec" in body else bool(old.get("rec"))}
                 con.execute("UPDATE companies SET holdq_json=? WHERE id=?", (json.dumps(h), cid)); con.commit()
                 holdq_audio(co, h, force=h["ann"] != old.get("ann") or h["lang"] != old.get("lang") or (h["ord"] and not old.get("ord")))
                 return company_json(con, company(con, cid))
@@ -3870,6 +4005,8 @@ def api_route(method, path, q, body):
                 raise ApiError(400, "bad request")
             if sub == "parked" and method == "GET": return {"parked": parked_calls(con, cid)}
             if sub == "holdq" and method == "GET": return {"holdq": holdq_list(con, cid)}
+            if sub == "insights" and method == "GET":      # owner's Insights page: call numbers + AI summaries of recorded calls
+                return insights_json(con, company(con, cid), int(q.get("days") or 7) if str(q.get("days") or "7").isdigit() else 7)
             if sub == "holdq_move" and method == "POST":   # owner moves a waiting caller to another person or department (rings them as soon as they're free)
                 hid = int(body.get("id") or 0); to = str(body.get("to") or "").strip().upper()
                 w = con.execute("SELECT * FROM hold_wait WHERE id=? AND co=? AND state='wait'", (hid, cid)).fetchone()
@@ -4305,6 +4442,8 @@ if __name__ == "__main__":
         ns = [n.get("phoneNumber") for n in r.get("availableNumbers") or []]
         print(f"Numbers for sale in {ac}:", ", ".join(ns) or "none right now")
         print("Prices:", "; ".join(f"{n.get('phoneNumber')} setup {((n.get('setupPrice') or {}).get('amount'))} monthly {((n.get('monthlyPrice') or {}).get('amount'))}" for n in (r.get("availableNumbers") or [])[:2]))
+    elif sys.argv[1:2] == ["insights"]:        # insights [--quiet] — recorded calls → transcript + AI summary (cron every 5 min)
+        insights_run(quiet="--quiet" in sys.argv)
     elif sys.argv[1:2] == ["carrier-watch"]:   # carrier-watch [--force] — the outage test (cron every 5 min; runs when due, or now with --force)
         print(json.dumps(watch_run(force="--force" in sys.argv)))
     elif sys.argv[1:2] == ["auto-adopt"]:      # auto-adopt [--quiet] — new numbers from the Telnyx portal and the Sinch dashboard -> pool (cron)
