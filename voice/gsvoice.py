@@ -3228,6 +3228,8 @@ def _agi_modes(a, mode, args):
                 if ok:
                     cur = con.execute("INSERT INTO calls (sip_user, direction, peer, started_at, billsec, result) VALUES (?,?,?,?,0,?)", (cust["sip_user"], "out", num, iso(now()), mode))
                     a.set("GS_OK", "1"); a.set("GS_NUM", num); a.set("GS_XCALL", str(cur.lastrowid)); a.set("GS_XMAX", str(max(60, int(maxsec))))
+                    if co and holdq_cfg(co).get("rec") and (mode == "fwd" or not all_party_area(num)):
+                        a.set("__GS_RECOUT", "1")         # insights: a forwarded / transferred call keeps being recorded on the outside leg
                     # the carrier only accepts our own numbers as caller ID (the original caller's number is refused)
                     a.set("GS_CID", "+" + ((co_main_did(con, co) if co else "") or cust["did"] or ""))
                 else:

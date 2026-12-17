@@ -16,6 +16,9 @@ C_NEW = C_OLD + ' same => n,ExecIf($["${GS_RECOUT}" = "1"]?MixMonitor(/var/lib/g
 OLD_PB = ' same => n,ExecIf($["${GS_RECOUT}" != ""]?Playback(${GS_RECOUT}))\n'          # earlier version: notice to the person called — removed
 if OLD_PB in s: s = s.replace(OLD_PB, "").replace('$["${GS_RECOUT}" != ""]?MixMonitor', '$["${GS_RECOUT}" = "1"]?MixMonitor'); ch = True; print("outgoing calls: notice removed")
 if "GS_RECOUT" not in s and C_OLD in s: s = s.replace(C_OLD, C_NEW, 1); ch = True; print("outgoing calls: recording added (no notice)")
+D_OLD = " same => n(ext),Gosub(gs-pushwait,s,1(GS_DIALS))\n same => n,Dial(${GS_DIALS},25)\n same => n,Goto(gs-vm,s,1)\n"
+D_NEW = " same => n(ext),Gosub(gs-pushwait,s,1(GS_DIALS))\n same => n,Dial(${GS_DIALS},25,U(gs-ans^${GS_CALLID}^${GS_DEPT}))\n same => n,Goto(gs-vm,s,1)\n"
+if D_OLD in s: s = s.replace(D_OLD, D_NEW, 1); ch = True; print("forwarded calls: recording added")
 if ch:
     shutil.copy(P, P + ".bak-" + time.strftime("%Y%m%d%H%M%S")); open(P, "w").write(s); print("call recording for insights added")
 else: print("call recording already installed" if "GS_RECMSG" in s else "NOTE: menu layout not recognised, nothing changed")
