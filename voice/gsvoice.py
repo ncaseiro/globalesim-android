@@ -3073,8 +3073,10 @@ def _agi_modes(a, mode, args):
                     a.set("GS_MODE", mode)
                     if co and mode != "closed" and holdq_cfg(co).get("rec"):      # AI call insights: tell the caller, record once answered
                         try:
-                            rm = rec_notice(co)
-                            if rm: a.set("__GS_REC", "1"); a.set("GS_RECMSG", rm)
+                            a.set("__GS_REC", "1")
+                            said = mode == "ivr" and re.search(r"record|grabad|gravad", (co["greeting"] or ""), re.I)   # the menu greeting already says it
+                            rm = "" if said else rec_notice(co)
+                            if rm: a.set("GS_RECMSG", rm)
                         except Exception as e_: sys.stderr.write("rec %r\n" % e_)
             elif C["test_user"] and (not C["company_did"] or did == digits(C["company_did"]) or not did):
                 a.set("GS_OK", "1"); a.set("GS_USER", C["test_user"]); a.set("GS_DIALS", f"PJSIP/{C['test_user']}"); a.set("GS_CALLID", "0"); a.set("GS_MAXMS", str(4 * 3600 * 1000))
