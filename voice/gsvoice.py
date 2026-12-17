@@ -169,6 +169,7 @@ def db():
     # GlobaleSIM Free: a GlobaleSIM ID per account, contacts and app-to-app chat
     if "gsid" not in {r[1] for r in con.execute("PRAGMA table_info(customers)")}: con.execute("ALTER TABLE customers ADD COLUMN gsid TEXT")
     if "uname" not in {r[1] for r in con.execute("PRAGMA table_info(customers)")}: con.execute("ALTER TABLE customers ADD COLUMN uname TEXT")
+    if "direction" not in {r[1] for r in con.execute("PRAGMA table_info(call_insights)")}: con.execute("ALTER TABLE call_insights ADD COLUMN direction TEXT DEFAULT 'in'")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS customers_uname ON customers(uname) WHERE uname IS NOT NULL")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS customers_gsid ON customers(gsid) WHERE gsid IS NOT NULL")
     con.execute("CREATE TABLE IF NOT EXISTS free_contacts (owner TEXT, peer TEXT, name TEXT, added TEXT, blocked INTEGER DEFAULT 0, PRIMARY KEY (owner, peer))")
@@ -2663,17 +2664,19 @@ def insights_run(limit=20, quiet=False):
                     os.remove(f); continue                                   # too short to say anything / unknown call
                 names = {r["sip_user"]: r["display_name"] for r in con.execute("SELECT sip_user, display_name FROM customers WHERE company_id=?", (cu["company_id"],))}
             text = ai_transcribe(f)
-            ctx = f"caller {call['peer']}, called {names.get(call['sip_user'], '')}{' / ' + call['dept'] if 'dept' in call.keys() and call['dept'] else ''}, answered by {names.get(call['answered_by'] if 'answered_by' in call.keys() else '', '')}, {secs} seconds"
+            if call["direction"] == "out":
+                ctx = f"OUTGOING call made by our employee {names.get(call['sip_user'], '')} to {call['peer']}, {secs} seconds. The 'caller' fields mean the person our employee called."
+            else: ctx = f"caller {call['peer']}, called {names.get(call['sip_user'], '')}{' / ' + call['dept'] if 'dept' in call.keys() and call['dept'] else ''}, answered by {names.get(call['answered_by'] if 'answered_by' in call.keys() else '', '')}, {secs} seconds"
             ins = insight_of(text, ctx) if len(text) > 30 else {"summary": "(too little talk to summarize)", "topic": "other", "mood": "neutral", "follow_up": 0, "follow_note": "", "order_no": "", "caller_name": "", "caller_role": "other"}
             with db() as con:
                 prev = con.execute("SELECT transcript, secs FROM call_insights WHERE call_id=?", (cid,)).fetchone()
                 if prev:                                                     # a transferred call: two recordings — keep them together
                     text = (prev["transcript"] or "") + "\n--- (transferred) ---\n" + text; secs += prev["secs"] or 0
                 con.execute("""INSERT OR REPLACE INTO call_insights (call_id, company_id, started_at, caller, line, answered_by, dept, secs, transcript, summary, topic, mood,
-                               follow_up, follow_note, order_no, caller_name, caller_role, done_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                               follow_up, follow_note, order_no, caller_name, caller_role, done_at, direction) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                             (cid, cu["company_id"], call["started_at"], call["peer"], call["sip_user"], call["answered_by"] if "answered_by" in call.keys() else "",
                              call["dept"] if "dept" in call.keys() else "", secs, text, ins["summary"], ins["topic"], ins["mood"], ins["follow_up"], ins["follow_note"],
-                             ins["order_no"], ins["caller_name"], ins["caller_role"], iso(now())))
+                             ins["order_no"], ins["caller_name"], ins["caller_role"], iso(now()), call["direction"]))
                 con.commit()
             os.remove(f); n += 1
         except Exception as e:
@@ -2707,7 +2710,7 @@ def insights_json(con, co, days=7):
         w = (c["answered_by"] if "answered_by" in c.keys() else "") or c["sip_user"]
         per[w] = per.get(w, 0) + 1
     nm = lambda u: (ms[u]["display_name"] if u in ms else u) or u
-    items = [dict(r) for r in con.execute("SELECT call_id, started_at, caller, line, answered_by, dept, secs, summary, topic, mood, follow_up, follow_note, order_no, caller_name, caller_role FROM call_insights WHERE company_id=? AND started_at>=? ORDER BY started_at DESC LIMIT 300", (co["id"], since))]
+    items = [dict(r) for r in con.execute("SELECT call_id, started_at, caller, line, answered_by, dept, secs, summary, topic, mood, follow_up, follow_note, order_no, caller_name, caller_role, direction FROM call_insights WHERE company_id=? AND started_at>=? ORDER BY started_at DESC LIMIT 300", (co["id"], since))]
     for it in items: it["line_name"] = nm(it["line"]); it["answered_name"] = nm(it["answered_by"]) if it["answered_by"] else ""
     topics = {}
     for it in items: topics[it["topic"]] = topics.get(it["topic"], 0) + 1
@@ -2942,6 +2945,11 @@ def _agi_modes(a, mode, args):
                 a.set("GS_CALLID", str(cur.lastrowid)); a.set("GS_CID", "+" + cid_num); a.set("GS_MAXMS", str(int(maxsec * 1000)))
                 a.set("GS_CO", f"co{co['id']}" if co else ""); a.set("GS_COMAX", str(max(2, len(co_members(con, co["id"], True)))) if co else "0")
                 a.set("GS_GMAX", str(C["guard"]["concurrent"])); a.set("GS_MAXSEC", str(max(60, int(maxsec))))
+                if co and holdq_cfg(co).get("rec") and holdq_cfg(co).get("recout", True):   # AI call insights on outgoing calls
+                    try:
+                        rm = rec_notice(co)
+                        if rm: a.set("__GS_RECOUT", rm)
+                    except Exception as e_: sys.stderr.write("recout %r\n" % e_)
             else:
                 event(con, user, "blocked_out", f"{reason} {dest}")
         elif mode in ("e911", "e933"):    # e911|e933 <endpoint>  — 911 call, or the 933 address read-back test

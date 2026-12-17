@@ -11,6 +11,10 @@ if "GS_RECMSG" not in s and A_OLD in s: s = s.replace(A_OLD, A_NEW, 1); ch = Tru
 B_OLD = "[gs-ans]\nexten => s,1,AGI(gs-agi.py,ans,${ARG1},${CHANNEL(endpoint)},${ARG2})\n"
 B_NEW = B_OLD + ' same => n,ExecIf($["${GS_REC}" = "1"]?MixMonitor(/var/lib/gsvoice/rec/c${ARG1}-${EPOCH}.wav))\n'
 if "MixMonitor(/var/lib/gsvoice/rec" not in s and B_OLD in s: s = s.replace(B_OLD, B_NEW, 1); ch = True
+C_OLD = "[gs-outans]\nexten => s,1,Set(GS_ANS=${EPOCH})\n"
+C_NEW = C_OLD + (' same => n,ExecIf($["${GS_RECOUT}" != ""]?Playback(${GS_RECOUT}))\n'
+                 ' same => n,ExecIf($["${GS_RECOUT}" != ""]?MixMonitor(/var/lib/gsvoice/rec/c${ARG1}-${EPOCH}.wav))\n')
+if "GS_RECOUT" not in s and C_OLD in s: s = s.replace(C_OLD, C_NEW, 1); ch = True; print("outgoing calls: recording added")
 if ch:
     shutil.copy(P, P + ".bak-" + time.strftime("%Y%m%d%H%M%S")); open(P, "w").write(s); print("call recording for insights added")
 else: print("call recording already installed" if "GS_RECMSG" in s else "NOTE: menu layout not recognised, nothing changed")
