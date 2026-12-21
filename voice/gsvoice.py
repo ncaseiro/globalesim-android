@@ -169,7 +169,10 @@ def db():
     # GlobaleSIM Free: a GlobaleSIM ID per account, contacts and app-to-app chat
     if "gsid" not in {r[1] for r in con.execute("PRAGMA table_info(customers)")}: con.execute("ALTER TABLE customers ADD COLUMN gsid TEXT")
     if "uname" not in {r[1] for r in con.execute("PRAGMA table_info(customers)")}: con.execute("ALTER TABLE customers ADD COLUMN uname TEXT")
-    if "direction" not in {r[1] for r in con.execute("PRAGMA table_info(call_insights)")}: con.execute("ALTER TABLE call_insights ADD COLUMN direction TEXT DEFAULT 'in'")
+    ic = {r[1] for r in con.execute("PRAGMA table_info(call_insights)")}
+    if "direction" not in ic: con.execute("ALTER TABLE call_insights ADD COLUMN direction TEXT DEFAULT 'in'")
+    for col in ("fu_done_at", "fu_done_by"):                 # Quarterback notes: a follow-up marked done
+        if col not in ic: con.execute(f"ALTER TABLE call_insights ADD COLUMN {col} TEXT")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS customers_uname ON customers(uname) WHERE uname IS NOT NULL")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS customers_gsid ON customers(gsid) WHERE gsid IS NOT NULL")
     con.execute("CREATE TABLE IF NOT EXISTS free_contacts (owner TEXT, peer TEXT, name TEXT, added TEXT, blocked INTEGER DEFAULT 0, PRIMARY KEY (owner, peer))")
@@ -2645,7 +2648,8 @@ def insight_of(transcript, ctx):
               "Answer ONLY with a JSON object, no other text, with these keys: "
               '"summary" (1-2 short sentences: who called, what they needed, how it ended), '
               f'"topic" (one of: {", ".join(INSIGHT_TOPICS)}), "mood" ("happy", "neutral" or "upset"), '
-              '"follow_up" (true if someone at the office still has to do something or call back), "follow_note" (what, or ""), '
+              '"follow_up" (true only if someone at the office still has to do something or call someone back; false when the call only reached voicemail, an automated phone menu or a robocall and nobody was spoken to), '
+              '"follow_note" (what exactly to do, with names, phone numbers, load/order details and day, or ""), '
               '"order_no" (an order / load number mentioned, digits only, or ""), "caller_name" (or ""), '
               '"caller_role" ("driver", "carrier", "broker", "shipper", "customer" or "other"). Never invent facts that are not in the call.')
     out = ai_chat(sysmsg, f"Call details: {ctx}\n\nTranscript:\n{transcript[:12000]}")
@@ -4231,6 +4235,28 @@ def api_route(method, path, q, body):
                         "ports": {"udp": 5060, "tcp": 5060, "tls": 5061}, "brand": c["desk_brand"] or "", "mac": c["desk_mac"] or "",
                         "prov_url": f"https://{C['sip_domain']}/prov/{co['prov_token']}/" if co and co["prov_token"] else "", "prov_file": ext_file,
                         "registered": bool(ast_rx(f"pjsip show aor {u}-desk").count("Contact:  " + u + "-desk/")) if c["desk_pass"] else False}
+            if sub == "qb" and method == "GET":                # Quarterback notes: this person's open follow-ups from AI call summaries (?all=1: the whole team, for the owner)
+                co = co_of(con, c)
+                if not co: return {"notes": []}
+                names = {r["sip_user"]: r["display_name"] or r["sip_user"] for r in con.execute("SELECT sip_user, display_name FROM customers WHERE company_id=?", (co["id"],))}
+                since = iso(now() - dt.timedelta(days=int(q.get("days") or 14) if str(q.get("days") or "14").isdigit() else 14))
+                rows = con.execute("""SELECT call_id, started_at, direction, caller, caller_name, line, answered_by, order_no, summary, follow_note FROM call_insights
+                                      WHERE company_id=? AND follow_up=1 AND (fu_done_at IS NULL OR fu_done_at='') AND started_at>=? ORDER BY started_at""", (co["id"], since)).fetchall()
+                out = []
+                for r in rows:
+                    who = r["answered_by"] or r["line"]
+                    if q.get("all") != "1" and who != u: continue
+                    out.append({"id": r["call_id"], "at": r["started_at"], "dir": r["direction"] or "in", "phone": r["caller"], "name": r["caller_name"] or "",
+                                "who": names.get(who, ""), "order": r["order_no"] or "", "summary": r["summary"] or "", "todo": r["follow_note"] or ""})
+                return {"notes": out}
+            if sub == "qb_done" and method == "POST":           # mark a follow-up done (or undo)
+                co = co_of(con, c)
+                r = con.execute("SELECT * FROM call_insights WHERE call_id=? AND company_id=?", (int(body.get("id") or 0), co["id"] if co else -1)).fetchone()
+                if not r: raise ApiError(404, "not found")
+                if not body.get("all") and (r["answered_by"] or r["line"]) != u: raise ApiError(403, "not your follow-up")
+                undo = bool(body.get("undo"))
+                con.execute("UPDATE call_insights SET fu_done_at=?, fu_done_by=? WHERE call_id=?", (None if undo else iso(now()), None if undo else str(body.get("by") or u)[:80], r["call_id"]))
+                con.commit(); return {"ok": True}
             if sub == "team" and method == "GET":              # the company's extensions and who is free right now
                 co = co_of(con, c)
                 return {"team": team_json(con, co, u) if co else []}
