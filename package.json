@@ -56,11 +56,6 @@
         "en-US"
       ],
       "addAutoLaunchExtension": true,
-      "capabilities": [
-        "runFullTrust",
-        "internetClient",
-        "microphone"
-      ],
       "artifactName": "GlobaleSIM-Office-${version}.${ext}"
     }
   }
