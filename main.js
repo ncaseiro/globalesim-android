@@ -26,8 +26,9 @@ function showWin() {
   win.show(); win.focus();
 }
 
+const IS_STORE = !!process.windowsStore;
 function autoStart(on) {
-  app.setLoginItemSettings({ openAtLogin: on, args: ['--hidden'] });
+  if (!IS_STORE) app.setLoginItemSettings({ openAtLogin: on, args: ['--hidden'] });
   const c = cfg(); c.autostart = on; saveCfg(c);
 }
 
@@ -38,8 +39,7 @@ function buildTray() {
     { label: 'Open GlobaleSIM Office', click: showWin },
     { label: 'Reload', click: () => win && win.reload() },
     { type: 'separator' },
-    { label: 'Start with Windows', type: 'checkbox', checked: app.getLoginItemSettings().openAtLogin, click: (i) => autoStart(i.checked) },
-    { type: 'separator' },
+    ...(IS_STORE ? [] : [{ label: 'Start with Windows', type: 'checkbox', checked: app.getLoginItemSettings().openAtLogin, click: (i) => autoStart(i.checked) }, { type: 'separator' }]),
     { label: 'Quit (stop receiving calls)', click: () => { quitting = true; app.quit(); } },
   ]);
   tray.setContextMenu(menu());
@@ -64,6 +64,12 @@ function createWindow() {
   // links to other sites open in the normal browser
   win.webContents.setWindowOpenHandler(({ url }) => { if (!allowed(url)) { shell.openExternal(url); return { action: 'deny' }; } return { action: 'allow' }; });
   win.webContents.on('will-navigate', (e, url) => { if (!allowed(url)) { e.preventDefault(); shell.openExternal(url); } });
+
+  // the page crashed or froze (e.g. after the PC sleeps or the internet drops): reload it so calls keep ringing
+  win.webContents.on('render-process-gone', (e, d) => { if (d.reason !== 'clean-exit') setTimeout(() => win && win.loadURL(OFFICE_URL), 2000); });
+  let hung = null;
+  win.webContents.on('unresponsive', () => { clearTimeout(hung); hung = setTimeout(() => win && win.webContents.forcefullyCrashRenderer(), 20000); });
+  win.webContents.on('responsive', () => clearTimeout(hung));
 
   // no internet / server hiccup: try again
   win.webContents.on('did-fail-load', (e, code) => { if (code !== -3) setTimeout(() => win && win.loadURL(OFFICE_URL), 5000); });
