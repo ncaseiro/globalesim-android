@@ -171,6 +171,7 @@ def db():
     if "uname" not in {r[1] for r in con.execute("PRAGMA table_info(customers)")}: con.execute("ALTER TABLE customers ADD COLUMN uname TEXT")
     ic = {r[1] for r in con.execute("PRAGMA table_info(call_insights)")}
     if "direction" not in ic: con.execute("ALTER TABLE call_insights ADD COLUMN direction TEXT DEFAULT 'in'")
+    if "audio" not in ic: con.execute("ALTER TABLE call_insights ADD COLUMN audio TEXT")   # kept recordings (mp3 names), deleted after a few days
     for col in ("fu_done_at", "fu_done_by"):                 # Quarterback notes: a follow-up marked done
         if col not in ic: con.execute(f"ALTER TABLE call_insights ADD COLUMN {col} TEXT")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS customers_uname ON customers(uname) WHERE uname IS NOT NULL")
@@ -2601,6 +2602,17 @@ def ivr_ord_greeting(co, ivj, h):
     return f1, (rest_f if rest_f and os.path.exists(rest_f + ".wav") else "")
 # ---------------------------------------------------------------- AI call insights (record → Telnyx speech-to-text → summary)
 REC_DIR = lambda: os.path.join(C["data_dir"], "rec")
+KEEP_DIR = lambda: os.path.join(C["data_dir"], "rec", "keep")
+REC_KEEP_DAYS = 3                                            # call audio is kept this long (for checking a call), transcripts 90 days
+def rec_keep(f, cid):
+    """Save a compressed copy of a recording to listen back to; returns its file name or ''."""
+    try:
+        os.makedirs(KEEP_DIR(), exist_ok=True)
+        name = f"c{cid}-{int(os.path.getmtime(f))}.mp3"
+        r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", f, "-ac", "1", "-b:a", "32k", os.path.join(KEEP_DIR(), name)], timeout=120)
+        return name if r.returncode == 0 else ""
+    except Exception as e:
+        sys.stderr.write(f"rec keep {f}: {e}\n"); return ""
 # Area codes of the states where everyone on a call must agree to recording: outgoing calls to these are never recorded
 # (CA, CT, DE, FL, IL, MD, MA, MI, MT, NV, NH, PA, WA)
 ALL_PARTY_AREAS = set("""209 213 279 310 323 341 350 357 369 408 415 424 442 510 530 559 562 619 626 628 650 657 661 669 707 714 738 747 760 805 818 820 831 837 840 858 909 916 925 949 951
@@ -2678,20 +2690,24 @@ def insights_run(limit=20, quiet=False):
                 if not call or not cu or not cu["company_id"] or secs < 12:
                     os.remove(f); continue                                   # too short to say anything / unknown call
                 names = {r["sip_user"]: r["display_name"] for r in con.execute("SELECT sip_user, display_name FROM customers WHERE company_id=?", (cu["company_id"],))}
+            kept = rec_keep(f, cid)
             text = ai_transcribe(f)
             if call["direction"] == "out":
                 ctx = f"OUTGOING call made by our employee {names.get(call['sip_user'], '')} to {call['peer']}, {secs} seconds. The 'caller' fields mean the person our employee called."
             else: ctx = f"caller {call['peer']}, called {names.get(call['sip_user'], '')}{' / ' + call['dept'] if 'dept' in call.keys() and call['dept'] else ''}, answered by {names.get(call['answered_by'] if 'answered_by' in call.keys() else '', '')}, {secs} seconds"
             ins = insight_of(text, ctx) if len(text) > 30 else {"summary": "(too little talk to summarize)", "topic": "other", "mood": "neutral", "follow_up": 0, "follow_note": "", "order_no": "", "caller_name": "", "caller_role": "other"}
             with db() as con:
-                prev = con.execute("SELECT transcript, secs FROM call_insights WHERE call_id=?", (cid,)).fetchone()
+                prev = con.execute("SELECT transcript, secs, audio FROM call_insights WHERE call_id=?", (cid,)).fetchone()
+                audio = [kept] if kept else []
                 if prev:                                                     # a transferred call: two recordings — keep them together
                     text = (prev["transcript"] or "") + "\n--- (transferred) ---\n" + text; secs += prev["secs"] or 0
+                    audio = [a for a in (prev["audio"] or "").split(",") if a] + audio
                 con.execute("""INSERT OR REPLACE INTO call_insights (call_id, company_id, started_at, caller, line, answered_by, dept, secs, transcript, summary, topic, mood,
                                follow_up, follow_note, order_no, caller_name, caller_role, done_at, direction) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                             (cid, cu["company_id"], call["started_at"], call["peer"], call["sip_user"], call["answered_by"] if "answered_by" in call.keys() else "",
                              call["dept"] if "dept" in call.keys() else "", secs, text, ins["summary"], ins["topic"], ins["mood"], ins["follow_up"], ins["follow_note"],
                              ins["order_no"], ins["caller_name"], ins["caller_role"], iso(now()), call["direction"]))
+                con.execute("UPDATE call_insights SET audio=? WHERE call_id=?", (",".join(audio), cid))
                 con.commit()
             os.remove(f); n += 1
         except Exception as e:
@@ -2699,6 +2715,10 @@ def insights_run(limit=20, quiet=False):
             if time.time() - os.path.getmtime(f) > 3 * 86400:
                 try: os.remove(f)                                          # give up on a recording after 3 days
                 except OSError: pass
+    for k in glob.glob(os.path.join(KEEP_DIR(), "*.mp3")):              # call audio kept 3 days
+        try:
+            if time.time() - os.path.getmtime(k) > REC_KEEP_DAYS * 86400: os.remove(k)
+        except OSError: pass
     with db() as con:                                                    # transcripts kept 90 days
         con.execute("DELETE FROM call_insights WHERE started_at < ?", (iso(now() - dt.timedelta(days=90)),)); con.commit()
     if not quiet: print(f"insights: {n} calls summarized")
@@ -2725,8 +2745,10 @@ def insights_json(con, co, days=7):
         w = (c["answered_by"] if "answered_by" in c.keys() else "") or c["sip_user"]
         per[w] = per.get(w, 0) + 1
     nm = lambda u: (ms[u]["display_name"] if u in ms else u) or u
-    items = [dict(r) for r in con.execute("SELECT call_id, started_at, caller, line, answered_by, dept, secs, summary, topic, mood, follow_up, follow_note, order_no, caller_name, caller_role, direction FROM call_insights WHERE company_id=? AND started_at>=? ORDER BY started_at DESC LIMIT 300", (co["id"], since))]
-    for it in items: it["line_name"] = nm(it["line"]); it["answered_name"] = nm(it["answered_by"]) if it["answered_by"] else ""
+    items = [dict(r) for r in con.execute("SELECT call_id, started_at, caller, line, answered_by, dept, secs, summary, topic, mood, follow_up, follow_note, order_no, caller_name, caller_role, direction, audio FROM call_insights WHERE company_id=? AND started_at>=? ORDER BY started_at DESC LIMIT 300", (co["id"], since))]
+    for it in items:
+        it["line_name"] = nm(it["line"]); it["answered_name"] = nm(it["answered_by"]) if it["answered_by"] else ""
+        it["audio"] = [i for i, a in enumerate((it.get("audio") or "").split(",")) if a and os.path.exists(os.path.join(KEEP_DIR(), a))]
     topics = {}
     for it in items: topics[it["topic"]] = topics.get(it["topic"], 0) + 1
     return {"days": int(days), "on": bool(holdq_cfg(co).get("rec")),
@@ -4029,6 +4051,12 @@ def api_route(method, path, q, body):
                 raise ApiError(400, "bad request")
             if sub == "parked" and method == "GET": return {"parked": parked_calls(con, cid)}
             if sub == "holdq" and method == "GET": return {"holdq": holdq_list(con, cid)}
+            if sub == "recording" and method == "GET":     # owner: listen to a kept call recording (?id=call id &n=part)
+                r = con.execute("SELECT audio FROM call_insights WHERE call_id=? AND company_id=?", (int(q.get("id") or 0), cid)).fetchone()
+                parts = [a for a in ((r["audio"] if r else "") or "").split(",") if a]
+                n = int(q.get("n") or 0) if str(q.get("n") or "0").isdigit() else 0
+                if n >= len(parts) or not os.path.exists(os.path.join(KEEP_DIR(), parts[n])): raise ApiError(404, "recording deleted")
+                return ("raw", open(os.path.join(KEEP_DIR(), parts[n]), "rb").read(), "audio/mpeg")
             if sub == "insights" and method == "GET":      # owner's Insights page: call numbers + AI summaries of recorded calls
                 return insights_json(con, company(con, cid), int(q.get("days") or 7) if str(q.get("days") or "7").isdigit() else 7)
             if sub == "holdq_move" and method == "POST":   # owner moves a waiting caller to another person or department (rings them as soon as they're free)
