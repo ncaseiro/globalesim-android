@@ -2135,6 +2135,53 @@ ALERT_HELP = {"carrier_unregistered": "Calls in and out through Telnyx fail unti
               "heavy_use": "Nothing was blocked. Open the line in /phone-admin and look at its recent calls: many short calls to many different numbers = robocalling → pause the line. Long calls to a few numbers = a real heavy user.",
               "backup_failed": "Open the number in the Telnyx portal → Voice → Call forwarding and set it by hand. A pooled number must have forwarding OFF."}
 
+def site_mail(to, subject, text):
+    """Email through the website (office.php ?vhook=mail → Postmark)."""
+    url = C.get("order_hook_url") or (re.sub(r"app\.php.*$", "office.php?vhook=order", C["notify_url"]) if C.get("notify_url") else "")
+    if not url or not to: return False
+    try:
+        req = urllib.request.Request(url.replace("vhook=order", "vhook=mail"), method="POST",
+                                     data=json.dumps({"to": to, "subject": subject, "text": text}).encode(),
+                                     headers={"Content-Type": "application/json", "X-GS-Token": C["notify_token"] or C["api_token"]})
+        return bool(json.loads(urllib.request.urlopen(req, timeout=20).read() or b"{}").get("ok"))
+    except Exception as e:
+        sys.stderr.write("site_mail %r\n" % e); return False
+def eod_report(only=None, dry=False):
+    """End-of-day email to each company owner who records calls (AI insights): calls, missed & not called back, follow-ups, upset callers."""
+    fp = lambda n: (lambda d: f"({d[0:3]}) {d[3:6]}-{d[6:]}" if len(d) == 10 else (n or "unknown"))(digits(n or "")[-10:] if len(digits(n or "")) >= 10 else "")
+    hm = lambda t: (dt.datetime.strptime(t[:19], "%Y-%m-%d %H:%M:%S") - dt.timedelta(hours=6)).strftime("%-I:%M %p")
+    with db() as con:
+        cos = [c for c in con.execute("SELECT * FROM companies").fetchall() if (only is None or c["id"] == only) and holdq_cfg(c).get("rec")]
+        for co in cos:
+            if not co["main_user"]: continue
+            owner = con.execute("SELECT email FROM customers WHERE sip_user=?", (co["main_user"],)).fetchone()
+            if not owner or not owner["email"]: continue
+            r = insights_json(con, co, 1)
+            per = {}
+            for it in r["items"]:
+                if it["follow_up"]:
+                    q = con.execute("SELECT fu_done_at FROM call_insights WHERE call_id=?", (it["call_id"],)).fetchone()
+                    if not (q and q["fu_done_at"]): per.setdefault(it["answered_name"] or it["line_name"] or "?", []).append(it)
+            pct = round(100 * r["answered"] / r["calls_in"]) if r["calls_in"] else 0
+            busiest = max(r["hours"], key=lambda h: h["calls"]) if r["hours"] else None
+            L = [f"{co['name']} — end of day report ({(now() - dt.timedelta(hours=6)).strftime('%A, %b %-d')})", "",
+                 f"Calls in: {r['calls_in']}   answered: {r['answered']} ({pct}%)   missed: {r['missed']}",
+                 f"Calls out: {r['calls_out']}"]
+            if busiest and busiest["calls"]: L.append(f"Busiest hour: {busiest['hour'] % 12 or 12}{'am' if busiest['hour'] < 12 else 'pm'} ({busiest['calls']} calls)")
+            L += ["", "WHO ANSWERED"] + [f"  {p['name']}: {p['answered']}" for p in r["by_person"]] or ["  nobody"]
+            L += ["", f"MISSED AND NOT CALLED BACK ({len(r['unreturned'])})"] + ([f"  {fp(u['caller'])} → {u['line']} at {hm(u['at'])}" for u in r["unreturned"]] or ["  none 👍"])
+            n_fu = sum(len(v) for v in per.values())
+            L += ["", f"OPEN FOLLOW-UPS ({n_fu})"]
+            for who, its in per.items():
+                L.append(f"  {who}:")
+                L += [f"    • {it['follow_note'] or it['summary']} ({it['caller_name'] or fp(it['caller'])}{', order ' + it['order_no'] if it['order_no'] else ''})" for it in its]
+            if not per: L.append("  none 👍")
+            up = [it for it in r["items"] if it["mood"] == "upset"]
+            L += ["", f"UPSET CALLERS ({len(up)})"] + ([f"  • {it['caller_name'] or fp(it['caller'])} with {it['answered_name'] or it['line_name']} at {hm(it['started_at'])}: {it['summary']}" for it in up] or ["  none"])
+            L += ["", "Open the Office → Insights to read every call summary and play the recordings (kept 3 days)."]
+            subj = f"{co['name']}: {r['calls_in']} calls in, {len(r['unreturned'])} not called back, {n_fu} follow-ups"
+            if dry: print(subj); print("\n".join(L)); continue
+            print(co["name"], "→", owner["email"], "sent" if site_mail([owner["email"]], subj, "\n".join(L)) else "NOT sent")
 def report_main():
     """Daily security report → emailed to the owner by the website."""
     with _lock, db() as con:
@@ -4607,6 +4654,8 @@ if __name__ == "__main__":
     elif sys.argv[1:2] == ["agi"]: agi_main(sys.argv[2:])
     elif sys.argv[1:2] == ["daily"]: daily_main()
     elif sys.argv[1:2] == ["report"]: report_main()
+    elif sys.argv[1:2] == ["eod"]:            # eod [company id] [--dry] — end-of-day email to the owner (cron 6:05 pm Central)
+        eod_report(int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else None, "--dry" in sys.argv)
     elif sys.argv[1:2] == ["sms-setup"]: sms_setup(os.environ.get("GSVOICE_CONF", "/etc/gsvoice/gsvoice.json"))
     elif sys.argv[1:2] == ["sinch-check"]:     # sinch-check [area code] — key works? trunk found? numbers for sale? (buys nothing)
         if not sinch_on(): print("Sinch API is not set up (run the installer and fill in the Sinch questions)"); sys.exit(1)
