@@ -2767,15 +2767,33 @@ FAX_NAME = re.compile(r"f_[0-9a-f]{32}\.pdf")
 FAX_FINAL = ("delivered", "failed", "canceled")
 def fax_dir():
     d = os.path.join(C["data_dir"], "fax"); os.makedirs(d, exist_ok=True); return d
+def voice_profile_id():
+    """The Outbound Voice Profile our phone calls already use (so faxes may dial out the same way)."""
+    cid = C.get("telnyx_connection_id")
+    if cid:
+        for kind in ("credential_connections", "ip_connections", "fqdn_connections"):
+            try:
+                o = ((telnyx("GET", f"/{kind}/{cid}").get("data") or {}).get("outbound") or {})
+                if o.get("outbound_voice_profile_id"): return str(o["outbound_voice_profile_id"])
+            except Exception: pass
+    ps = telnyx("GET", "/outbound_voice_profiles?page[size]=20").get("data") or []
+    ps = [p for p in ps if p.get("enabled", True)] or ps
+    return str(ps[0]["id"]) if ps else ""
 def fax_app_id(con):
-    """The Telnyx Fax Application faxes are sent with — made automatically the first time."""
+    """The Telnyx Fax Application faxes are sent with — made automatically the first time, with our outbound voice profile."""
     a = setting(con, "fax_app_id")
-    if a: return a
     hook = f"https://{C['sip_domain']}/api/fax/in/{C.get('sms_hook_token') or 'x'}"
-    j = telnyx("POST", "/fax_applications", {"application_name": "GlobaleSIM Fax", "webhook_event_url": hook, "active": True})
-    a = str((j.get("data") or {}).get("id") or "")
-    if not a: raise ApiError(502, "Could not set up faxing at Telnyx.")
-    set_setting(con, "fax_app_id", a); con.commit()
+    if not a:
+        j = telnyx("POST", "/fax_applications", {"application_name": "GlobaleSIM Fax", "webhook_event_url": hook, "active": True})
+        a = str((j.get("data") or {}).get("id") or "")
+        if not a: raise ApiError(502, "Could not set up faxing at Telnyx.")
+        set_setting(con, "fax_app_id", a); con.commit()
+    if not setting(con, "fax_app_ovp"):
+        ovp = voice_profile_id()
+        if not ovp: raise ApiError(502, "Faxing needs an outbound voice profile at Telnyx — none was found.")
+        telnyx("PATCH", f"/fax_applications/{a}", {"application_name": "GlobaleSIM Fax", "webhook_event_url": hook, "active": True,
+                                                   "outbound": {"outbound_voice_profile_id": ovp}})
+        set_setting(con, "fax_app_ovp", ovp); con.commit()
     return a
 def fax_send(con, cu, to, pdf, name=""):
     d = digits(to)
