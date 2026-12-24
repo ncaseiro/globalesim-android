@@ -123,6 +123,8 @@ def db():
         created_at TEXT, heard INTEGER DEFAULT 0);
     CREATE INDEX IF NOT EXISTS vm_user ON voicemails(sip_user, id);
     CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS faxes (id INTEGER PRIMARY KEY, company_id INTEGER, sip_user TEXT, to_num TEXT, from_num TEXT, fax_id TEXT, status TEXT,
+        pages INTEGER, reason TEXT, file TEXT, name TEXT, created_at TEXT, updated_at TEXT);
     CREATE TABLE IF NOT EXISTS departments (id INTEGER PRIMARY KEY, company_id INTEGER, name TEXT, exts TEXT DEFAULT '[]', created_at TEXT);
     CREATE TABLE IF NOT EXISTS geo911 (sip_user TEXT PRIMARY KEY, lat REAL, lon REAL, acc REAL, address TEXT, at REAL);
     CREATE TABLE IF NOT EXISTS stock (number TEXT PRIMARY KEY, phone_id TEXT, bought_at TEXT, note TEXT, available_at TEXT, prev_email TEXT);
@@ -2760,6 +2762,61 @@ def insights_json(con, co, days=7):
             "topics": sorted([{"topic": t, "calls": n} for t, n in topics.items()], key=lambda x: -x["calls"]),
             "upset": sum(1 for it in items if it["mood"] == "upset"), "follow_ups": sum(1 for it in items if it["follow_up"]),
             "summarized": len(items), "items": items}
+# ---------------------------------------------------------------- Fax (Telnyx Programmable Fax: send a PDF from the company number)
+FAX_NAME = re.compile(r"f_[0-9a-f]{32}\.pdf")
+FAX_FINAL = ("delivered", "failed", "canceled")
+def fax_dir():
+    d = os.path.join(C["data_dir"], "fax"); os.makedirs(d, exist_ok=True); return d
+def fax_app_id(con):
+    """The Telnyx Fax Application faxes are sent with — made automatically the first time."""
+    a = setting(con, "fax_app_id")
+    if a: return a
+    hook = f"https://{C['sip_domain']}/api/fax/in/{C.get('sms_hook_token') or 'x'}"
+    j = telnyx("POST", "/fax_applications", {"application_name": "GlobaleSIM Fax", "webhook_event_url": hook, "active": True})
+    a = str((j.get("data") or {}).get("id") or "")
+    if not a: raise ApiError(502, "Could not set up faxing at Telnyx.")
+    set_setting(con, "fax_app_id", a); con.commit()
+    return a
+def fax_send(con, cu, to, pdf, name=""):
+    d = digits(to)
+    if len(d) == 10: d = "1" + d
+    if len(d) < 11 or d.startswith("1911") or d[:4] in ("1900", "1976"): raise ApiError(400, "Enter a full 10-digit fax number.")
+    if not pdf.startswith(b"%PDF"): raise ApiError(400, "The file must be a PDF.")
+    if len(pdf) > 20 * 1024 * 1024: raise ApiError(400, "The PDF is too big (20 MB max).")
+    co = co_of(con, cu)
+    main = con.execute("SELECT did FROM customers WHERE sip_user=?", (co["main_user"],)).fetchone() if co and co["main_user"] else None
+    frm = digits((main["did"] if main and main["did"] else "") or cu["did"] or "")
+    if not frm: raise ApiError(400, "Your line has no phone number to send a fax from.")
+    if len(frm) == 10: frm = "1" + frm
+    fname = "f_" + secrets.token_hex(16) + ".pdf"
+    with open(os.path.join(fax_dir(), fname), "wb") as f: f.write(pdf)
+    j = telnyx("POST", "/faxes", {"connection_id": fax_app_id(con), "media_url": f"https://{C['sip_domain']}/api/fax/m/{fname}",
+                                  "to": "+" + d, "from": "+" + frm, "quality": "high", "store_media": False})
+    fd = j.get("data") or {}
+    cur = con.execute("INSERT INTO faxes (company_id, sip_user, to_num, from_num, fax_id, status, pages, reason, file, name, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (co["id"] if co else 0, cu["sip_user"], d, frm, str(fd.get("id") or ""), str(fd.get("status") or "queued"), 0, "", fname, str(name or "")[:120], iso(now()), iso(now())))
+    con.commit()
+    return {"ok": True, "id": cur.lastrowid, "status": fd.get("status") or "queued"}
+def fax_update(con, fax_id, data):
+    st = str(data.get("status") or "")
+    if not st: return
+    con.execute("UPDATE faxes SET status=?, pages=COALESCE(?, pages), reason=?, updated_at=? WHERE fax_id=?",
+                (st, data.get("page_count"), str(data.get("failure_reason") or "")[:200], iso(now()), fax_id))
+    con.commit()
+def fax_list(con, cu):
+    co = co_of(con, cu)
+    rows = con.execute("SELECT * FROM faxes WHERE " + ("company_id=?" if co else "sip_user=?") + " ORDER BY id DESC LIMIT 30", (co["id"] if co else cu["sip_user"],)).fetchall()
+    for r in [r for r in rows if r["status"] not in FAX_FINAL][:5]:            # still going: ask Telnyx how it is doing
+        try: fax_update(con, r["fax_id"], telnyx("GET", f"/faxes/{r['fax_id']}").get("data") or {})
+        except Exception as e: sys.stderr.write(f"fax status: {e}\n")
+    for f in glob.glob(os.path.join(fax_dir(), "f_*.pdf")):                    # the PDF is only needed while Telnyx sends it
+        try:
+            if time.time() - os.path.getmtime(f) > 2 * 86400: os.remove(f)
+        except OSError: pass
+    names = {m["sip_user"]: m["display_name"] for m in (co_members(con, co["id"]) if co else [])}
+    rows = con.execute("SELECT * FROM faxes WHERE " + ("company_id=?" if co else "sip_user=?") + " ORDER BY id DESC LIMIT 30", (co["id"] if co else cu["sip_user"],)).fetchall()
+    return [{"id": r["id"], "to": r["to_num"], "from": r["from_num"], "status": r["status"], "pages": r["pages"] or 0, "reason": r["reason"] or "",
+             "name": r["name"] or "", "by": names.get(r["sip_user"], ""), "at": r["created_at"]} for r in rows]
 def is_winchester(card): return any("winchester" in (card.get(k) or "").lower() for k in ("orig", "dest"))
 def hq_ord_file(hid, kind): return os.path.join(C["data_dir"], "hqord", (f"h{int(hid)}" if str(hid).isdigit() else str(hid)) + f"-{kind}")
 def hq_ord_clean(hid):
@@ -4263,6 +4320,13 @@ def api_route(method, path, q, body):
                         "ports": {"udp": 5060, "tcp": 5060, "tls": 5061}, "brand": c["desk_brand"] or "", "mac": c["desk_mac"] or "",
                         "prov_url": f"https://{C['sip_domain']}/prov/{co['prov_token']}/" if co and co["prov_token"] else "", "prov_file": ext_file,
                         "registered": bool(ast_rx(f"pjsip show aor {u}-desk").count("Contact:  " + u + "-desk/")) if c["desk_pass"] else False}
+            if sub == "fax" and method == "POST":              # send a PDF as a fax from the company number
+                import base64 as _b64
+                try: pdf = _b64.b64decode(str(body.get("pdf_b64") or ""), validate=False)
+                except Exception: raise ApiError(400, "The file could not be read.")
+                return fax_send(con, c, str(body.get("to") or ""), pdf, str(body.get("name") or ""))
+            if sub == "faxes" and method == "GET":
+                return {"faxes": fax_list(con, c)}
             if sub == "qb" and method == "GET":                # Quarterback notes: this person's open follow-ups from AI call summaries (?all=1: the whole team, for the owner)
                 co = co_of(con, c)
                 if not co: return {"notes": []}
@@ -4466,6 +4530,27 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_response(200); self.send_header("Content-Type", ct)
                 else: b = b"not found"; self.send_response(404); self.send_header("Content-Type", "text/plain")
                 self.send_header("Content-Length", str(len(b))); self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(b)
+                return
+            if method == "GET" and self.path.startswith("/api/fax/m/"):      # fax PDFs: Telnyx downloads them by their secret name
+                name = self.path.split("?")[0].rsplit("/", 1)[-1]; fp = os.path.join(fax_dir(), name)
+                if FAX_NAME.fullmatch(name) and os.path.isfile(fp):
+                    with open(fp, "rb") as f: b = f.read()
+                    self.send_response(200); self.send_header("Content-Type", "application/pdf")
+                else: b = b"not found"; self.send_response(404); self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(b))); self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(b)
+                return
+            if method == "POST" and self.path.startswith("/api/fax/in/"):    # Telnyx fax status webhook (secret in the URL)
+                n = int(self.headers.get("Content-Length") or 0); raw = self.rfile.read(min(n, 200000)) if n else b"{}"
+                tokp = self.path.rsplit("/", 1)[-1].split("?")[0]
+                ok = bool(C.get("sms_hook_token")) and hmac.compare_digest(tokp, C["sms_hook_token"])
+                if ok:
+                    try:
+                        p = ((json.loads(raw or b"{}").get("data") or {}).get("payload") or {})
+                        if p.get("fax_id"):
+                            with db() as con: fax_update(con, p["fax_id"], p)
+                    except Exception as e: sys.stderr.write("fax hook %r\n" % e)
+                b = json.dumps({"ok": ok}).encode()
+                self.send_response(200 if ok else 404); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
                 return
             if method == "GET" and self.path.split("?")[0] == "/api/ping":   # outside watchdog (no secret needed)
                 res = ping(); code = 200 if res["ok"] else 503
