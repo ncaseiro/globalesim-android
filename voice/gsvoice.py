@@ -174,6 +174,8 @@ def db():
     ic = {r[1] for r in con.execute("PRAGMA table_info(call_insights)")}
     if "direction" not in ic: con.execute("ALTER TABLE call_insights ADD COLUMN direction TEXT DEFAULT 'in'")
     if "audio" not in ic: con.execute("ALTER TABLE call_insights ADD COLUMN audio TEXT")   # kept recordings (mp3 names), deleted after a few days
+    fc = {r[1] for r in con.execute("PRAGMA table_info(faxes)")}
+    if "direction" not in fc: con.execute("ALTER TABLE faxes ADD COLUMN direction TEXT DEFAULT 'out'")   # 'in' = a fax we received
     for col in ("fu_done_at", "fu_done_by"):                 # Quarterback notes: a follow-up marked done
         if col not in ic: con.execute(f"ALTER TABLE call_insights ADD COLUMN {col} TEXT")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS customers_uname ON customers(uname) WHERE uname IS NOT NULL")
@@ -1027,7 +1029,7 @@ def voipms_adopt(say=print):
         d = digits(str(x.get("did") or "")); d = ("1" + d) if len(d) == 10 else d
         if len(d) != 11 or d in skip or str(x.get("routing") or "") != acct: continue
         with _lock, db() as con:
-            if con.execute("SELECT 1 FROM customers WHERE did=? UNION SELECT 1 FROM stock WHERE number=? UNION SELECT 1 FROM departments WHERE did=?", (d, d, d)).fetchone(): continue
+            if con.execute("SELECT 1 FROM customers WHERE did=? UNION SELECT 1 FROM stock WHERE number=? UNION SELECT 1 FROM departments WHERE did=? UNION SELECT 1 FROM settings WHERE k=?", (d, d, d, "fax_did_" + d)).fetchone(): continue
             con.execute("INSERT INTO stock (number, phone_id, bought_at, note, available_at) VALUES (?,?,?,?,?)", (d, "voipms:+" + d, iso(now()), "VoIP.ms portal", iso(now())))
             event(con, "admin", "stock_adopt", d + " (VoIP.ms, automatic)"); con.commit(); added += 1; say(f"  {d}: added to the pool (VoIP.ms)")
     return added
@@ -1152,7 +1154,7 @@ def telnyx_adopt_new(say=print):
         # numbers being ported in (or just ported) belong to a customer already — never put those in the pool
         if str(n.get("status") or "active") != "active" or "port" in str(n.get("source_type") or n.get("number_type_source") or "").lower(): continue
         with _lock, db() as con:
-            if con.execute("SELECT 1 FROM customers WHERE did=? UNION SELECT 1 FROM stock WHERE number=? UNION SELECT 1 FROM departments WHERE did=?", (d, d, d)).fetchone(): continue
+            if con.execute("SELECT 1 FROM customers WHERE did=? UNION SELECT 1 FROM stock WHERE number=? UNION SELECT 1 FROM departments WHERE did=? UNION SELECT 1 FROM settings WHERE k=?", (d, d, d, "fax_did_" + d)).fetchone(): continue
             pid = str(n["id"])
             try:
                 if C["telnyx_connection_id"] and str(n.get("connection_id") or "") != str(C["telnyx_connection_id"]):
@@ -2811,7 +2813,8 @@ def insights_json(con, co, days=7):
             "summarized": len(items), "items": items}
 # ---------------------------------------------------------------- Fax (Telnyx Programmable Fax: send a PDF from the company number)
 FAX_NAME = re.compile(r"f_[0-9a-f]{32}\.pdf")
-FAX_FINAL = ("delivered", "failed", "canceled")
+FAX_FINAL = ("delivered", "failed", "canceled", "received")
+FAX_KEEP_DAYS = 30                                            # sent and received fax PDFs are kept this long (viewable in the Office)
 def fax_dir():
     d = os.path.join(C["data_dir"], "fax"); os.makedirs(d, exist_ok=True); return d
 def voice_profile_id():
@@ -2842,12 +2845,25 @@ def fax_app_id(con):
                                                    "outbound": {"outbound_voice_profile_id": ovp}})
         set_setting(con, "fax_app_ovp", ovp); con.commit()
     return a
-def fax_send(con, cu, to, pdf, name=""):
+def fax_merge(cover, pdf):
+    """Cover sheet first, then the document (poppler's pdfunite)."""
+    import shutil, tempfile
+    if not shutil.which("pdfunite"): raise ApiError(500, "Cover sheets need poppler-utils on the phone server (apt install poppler-utils).")
+    with tempfile.TemporaryDirectory() as t:
+        a, b, o = (os.path.join(t, x) for x in ("c.pdf", "d.pdf", "o.pdf"))
+        open(a, "wb").write(cover); open(b, "wb").write(pdf)
+        r = subprocess.run(["pdfunite", a, b, o], capture_output=True, timeout=60)
+        if r.returncode or not os.path.isfile(o): raise ApiError(400, "The cover sheet could not be added to this PDF.")
+        return open(o, "rb").read()
+def fax_send(con, cu, to, pdf, name="", cover=b""):
     d = digits(to)
     if len(d) == 10: d = "1" + d
     if len(d) < 11 or d.startswith("1911") or d[:4] in ("1900", "1976"): raise ApiError(400, "Enter a full 10-digit fax number.")
     if not pdf.startswith(b"%PDF"): raise ApiError(400, "The file must be a PDF.")
     if len(pdf) > 20 * 1024 * 1024: raise ApiError(400, "The PDF is too big (20 MB max).")
+    if cover:
+        if not cover.startswith(b"%PDF"): raise ApiError(400, "The cover sheet could not be read.")
+        pdf = fax_merge(cover, pdf)
     co = co_of(con, cu)
     main = con.execute("SELECT did FROM customers WHERE sip_user=?", (co["main_user"],)).fetchone() if co and co["main_user"] else None
     frm = digits((main["did"] if main and main["did"] else "") or cu["did"] or "")
@@ -2868,20 +2884,113 @@ def fax_update(con, fax_id, data):
     con.execute("UPDATE faxes SET status=?, pages=COALESCE(?, pages), reason=?, updated_at=? WHERE fax_id=?",
                 (st, data.get("page_count"), str(data.get("failure_reason") or "")[:200], iso(now()), fax_id))
     con.commit()
+def fax_numbers(con):
+    """{fax number (11 digits): company id} — numbers moved to the fax application, so they receive faxes."""
+    return {r["k"][8:]: int(r["v"]) for r in con.execute("SELECT k, v FROM settings WHERE k LIKE 'fax_did_%'").fetchall() if str(r["v"]).isdigit()}
+def fax_pagecount(fp):
+    try:
+        m = re.search(r"Pages:\s+(\d+)", subprocess.run(["pdfinfo", fp], capture_output=True, text=True, timeout=20).stdout)
+        return int(m.group(1)) if m else 0
+    except Exception: return 0
 def fax_list(con, cu):
     co = co_of(con, cu)
-    rows = con.execute("SELECT * FROM faxes WHERE " + ("company_id=?" if co else "sip_user=?") + " ORDER BY id DESC LIMIT 30", (co["id"] if co else cu["sip_user"],)).fetchall()
-    for r in [r for r in rows if r["status"] not in FAX_FINAL][:5]:            # still going: ask Telnyx how it is doing
+    where, arg = ("company_id=?", co["id"]) if co else ("sip_user=?", cu["sip_user"])
+    rows = con.execute(f"SELECT * FROM faxes WHERE {where} ORDER BY id DESC LIMIT 40", (arg,)).fetchall()
+    for r in [r for r in rows if r["status"] not in FAX_FINAL and (r["direction"] or "out") == "out"][:5]:   # still going: ask Telnyx how it is doing
         try: fax_update(con, r["fax_id"], telnyx("GET", f"/faxes/{r['fax_id']}").get("data") or {})
         except Exception as e: sys.stderr.write(f"fax status: {e}\n")
-    for f in glob.glob(os.path.join(fax_dir(), "f_*.pdf")):                    # the PDF is only needed while Telnyx sends it
+    for f in glob.glob(os.path.join(fax_dir(), "*.pdf")) + glob.glob(os.path.join(fax_dir(), "pages", "*.png")):   # kept FAX_KEEP_DAYS, then gone
         try:
-            if time.time() - os.path.getmtime(f) > 2 * 86400: os.remove(f)
+            if time.time() - os.path.getmtime(f) > FAX_KEEP_DAYS * 86400: os.remove(f)
         except OSError: pass
     names = {m["sip_user"]: m["display_name"] for m in (co_members(con, co["id"]) if co else [])}
-    rows = con.execute("SELECT * FROM faxes WHERE " + ("company_id=?" if co else "sip_user=?") + " ORDER BY id DESC LIMIT 30", (co["id"] if co else cu["sip_user"],)).fetchall()
-    return [{"id": r["id"], "to": r["to_num"], "from": r["from_num"], "status": r["status"], "pages": r["pages"] or 0, "reason": r["reason"] or "",
-             "name": r["name"] or "", "by": names.get(r["sip_user"], ""), "at": r["created_at"]} for r in rows]
+    rows = con.execute(f"SELECT * FROM faxes WHERE {where} ORDER BY id DESC LIMIT 40", (arg,)).fetchall()
+    out = []
+    for r in rows:
+        fp = os.path.join(fax_dir(), r["file"] or "-")
+        has = bool(r["file"]) and os.path.isfile(fp)
+        pg = r["pages"] or 0
+        if has and not pg:
+            pg = fax_pagecount(fp)
+            if pg: con.execute("UPDATE faxes SET pages=? WHERE id=?", (pg, r["id"])); con.commit()
+        out.append({"id": r["id"], "dir": r["direction"] or "out", "to": r["to_num"], "from": r["from_num"], "status": r["status"], "pages": pg,
+                    "reason": r["reason"] or "", "name": r["name"] or "", "by": names.get(r["sip_user"], ""), "at": r["created_at"], "file": has})
+    return out
+def fax_row(con, cu, fid):
+    """A fax this person's company sent or received, and its PDF on disk."""
+    if not str(fid).isdigit(): raise ApiError(404, "Fax not found.")
+    co = co_of(con, cu)
+    r = con.execute("SELECT * FROM faxes WHERE id=?", (int(fid),)).fetchone()
+    if not r or (r["company_id"] != co["id"] if co else r["sip_user"] != cu["sip_user"]): raise ApiError(404, "Fax not found.")
+    fp = os.path.join(fax_dir(), r["file"] or "-")
+    if not r["file"] or not os.path.isfile(fp): raise ApiError(404, f"This fax is no longer kept (faxes are kept {FAX_KEEP_DAYS} days).")
+    return r, fp
+def fax_page_png(fp, n):
+    """Page n of a fax as a PNG picture (made once with poppler's pdftoppm, then cached)."""
+    d = os.path.join(fax_dir(), "pages"); os.makedirs(d, exist_ok=True)
+    base = os.path.join(d, os.path.basename(fp)[:-4] + f"-{int(n)}")
+    if not os.path.isfile(base + ".png"):
+        try: subprocess.run(["pdftoppm", "-png", "-r", "110", "-f", str(n), "-l", str(n), "-singlefile", fp, base], capture_output=True, timeout=60)
+        except FileNotFoundError: raise ApiError(500, "Fax pictures need poppler-utils on the phone server.")
+    if not os.path.isfile(base + ".png"): raise ApiError(404, "No such page.")
+    with open(base + ".png", "rb") as f: return f.read()
+_fax_busy = set()
+def fax_receive(p):
+    """A fax came in on a company's fax number (webhook fax.received): keep the PDF and email the owner."""
+    fid = str(p.get("fax_id") or "")
+    if not fid or fid in _fax_busy: return
+    _fax_busy.add(fid)
+    try:
+        to = digits(p.get("to")); frm = digits(p.get("from"))
+        if len(to) == 10: to = "1" + to
+        with db() as con:
+            cid = fax_numbers(con).get(to)
+            if not cid or con.execute("SELECT 1 FROM faxes WHERE fax_id=?", (fid,)).fetchone(): return
+        url = str(p.get("media_url") or "")
+        if not url.startswith("https://"): url = str((telnyx("GET", f"/faxes/{fid}").get("data") or {}).get("media_url") or "")
+        if not url.startswith("https://"): raise Exception("no media url")
+        pdf = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "gsvoice"}), timeout=90).read()
+        if not pdf.startswith(b"%PDF"): raise Exception("not a PDF")
+        fname = "r_" + secrets.token_hex(16) + ".pdf"; fp = os.path.join(fax_dir(), fname)
+        with open(fp, "wb") as f: f.write(pdf)
+        pages = int(p.get("page_count") or 0) or fax_pagecount(fp)
+        with db() as con:
+            con.execute("INSERT INTO faxes (company_id, sip_user, to_num, from_num, fax_id, status, pages, reason, file, name, created_at, updated_at, direction) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (cid, "", to, frm, fid, "received", pages, "partly received" if p.get("partial_content") else "", fname, "", iso(now()), iso(now()), "in"))
+            con.commit()
+            co = con.execute("SELECT * FROM companies WHERE id=?", (cid,)).fetchone()
+            owner = con.execute("SELECT email FROM customers WHERE sip_user=?", (co["main_user"],)).fetchone() if co and co["main_user"] else None
+        fmt = lambda d: (lambda x: f"({x[0:3]}) {x[3:6]}-{x[6:]}" if len(x) == 10 else (d or "unknown"))(d[-10:])
+        office = re.sub(r"app\.php.*$", "office.php", C.get("notify_url") or "") or "the Office"
+        if owner and owner["email"]:
+            site_mail(owner["email"], f"New fax from {fmt(frm)} ({pages} page{'s' if pages != 1 else ''})",
+                      f"A fax just came in.\n\nFrom: {fmt(frm)}\nTo: {fmt(to)} (your fax number)\nPages: {pages}\n\n"
+                      f"Open it in the Office, Fax tab: {office}\nFaxes are kept {FAX_KEEP_DAYS} days.\n")
+    except Exception as e: sys.stderr.write(f"fax receive {fid}: {e!r}\n")
+    finally: _fax_busy.discard(fid)
+def fax_number_cli(a):
+    """fax-number <company id> [number]: list spare pool numbers, or make one the company's fax number."""
+    if not a or not a[0].isdigit(): print("usage: gsvoice.py fax-number <company id> [10-digit number]"); return
+    cid = int(a[0])
+    with db() as con:
+        co = con.execute("SELECT * FROM companies WHERE id=?", (cid,)).fetchone()
+        if not co: print("No such company."); return
+        cur = [k for k, v in fax_numbers(con).items() if v == cid]
+        print("Fax number now: " + (", ".join(k[1:] for k in cur) if cur else "none"))
+        watch = watch_targets(con)[0]
+        spare = [r["number"] for r in con.execute("SELECT number, phone_id FROM stock ORDER BY number").fetchall()
+                 if r["phone_id"] and not is_alt(r["phone_id"]) and len(r["number"]) == 11 and r["number"] != watch]
+        if len(a) < 2:
+            print("Spare numbers you can pick:" if spare else "No spare Telnyx numbers in the pool.")
+            for n in spare[:40]: print("   " + n[1:])
+            return
+        d = digits(a[1]); d = "1" + d if len(d) == 10 else d
+        if d not in spare: print("That number is not a spare Telnyx number in the pool (or it is the outage-test number)."); return
+        pid = con.execute("SELECT phone_id FROM stock WHERE number=?", (d,)).fetchone()["phone_id"]
+        telnyx("PATCH", f"/phone_numbers/{pid}", {"connection_id": fax_app_id(con)})
+        con.execute("DELETE FROM stock WHERE number=?", (d,))
+        set_setting(con, "fax_did_" + d, str(cid)); event(con, "admin", "fax_number", f"{d} -> company {cid}"); con.commit()
+        print(f"Done: {d[1:]} now receives faxes for company {cid}. Send a test fax to it.")
 def is_winchester(card): return any("winchester" in (card.get(k) or "").lower() for k in ("orig", "dest"))
 def hq_ord_file(hid, kind): return os.path.join(C["data_dir"], "hqord", (f"h{int(hid)}" if str(hid).isdigit() else str(hid)) + f"-{kind}")
 def hq_ord_clean(hid):
@@ -4389,9 +4498,20 @@ def api_route(method, path, q, body):
                 import base64 as _b64
                 try: pdf = _b64.b64decode(str(body.get("pdf_b64") or ""), validate=False)
                 except Exception: raise ApiError(400, "The file could not be read.")
-                return fax_send(con, c, str(body.get("to") or ""), pdf, str(body.get("name") or ""))
+                try: cover = _b64.b64decode(str(body.get("cover_b64") or ""), validate=False)
+                except Exception: cover = b""
+                return fax_send(con, c, str(body.get("to") or ""), pdf, str(body.get("name") or ""), cover)
             if sub == "faxes" and method == "GET":
-                return {"faxes": fax_list(con, c)}
+                co = co_of(con, c)
+                nums = [k for k, v in fax_numbers(con).items() if co and v == co["id"]]
+                return {"faxes": fax_list(con, c), "fax_number": nums[0] if nums else ""}
+            if sub == "fax_pdf" and method == "GET":           # a sent or received fax, as the PDF
+                r, fp = fax_row(con, c, q.get("id") or "")
+                with open(fp, "rb") as f: return ("raw", f.read(), "application/pdf")
+            if sub == "fax_page" and method == "GET":          # one page of a fax, as a picture (for viewing in the Office)
+                r, fp = fax_row(con, c, q.get("id") or "")
+                n = int(q.get("p")) if str(q.get("p") or "").isdigit() else 1
+                return ("raw", fax_page_png(fp, max(1, min(n, 300))), "image/png")
             if sub == "qb" and method == "GET":                # Quarterback notes: this person's open follow-ups from AI call summaries (?all=1: the whole team, for the owner)
                 co = co_of(con, c)
                 if not co: return {"notes": []}
@@ -4598,7 +4718,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if method == "GET" and self.path.startswith("/api/fax/m/"):      # fax PDFs: Telnyx downloads them by their secret name
                 name = self.path.split("?")[0].rsplit("/", 1)[-1]; fp = os.path.join(fax_dir(), name)
-                if FAX_NAME.fullmatch(name) and os.path.isfile(fp):
+                if FAX_NAME.fullmatch(name) and os.path.isfile(fp) and time.time() - os.path.getmtime(fp) < 2 * 86400:
                     with open(fp, "rb") as f: b = f.read()
                     self.send_response(200); self.send_header("Content-Type", "application/pdf")
                 else: b = b"not found"; self.send_response(404); self.send_header("Content-Type", "text/plain")
@@ -4610,8 +4730,11 @@ class Handler(BaseHTTPRequestHandler):
                 ok = bool(C.get("sms_hook_token")) and hmac.compare_digest(tokp, C["sms_hook_token"])
                 if ok:
                     try:
-                        p = ((json.loads(raw or b"{}").get("data") or {}).get("payload") or {})
-                        if p.get("fax_id"):
+                        dd = (json.loads(raw or b"{}").get("data") or {}); p = dd.get("payload") or {}
+                        if p.get("fax_id") and str(p.get("direction") or "") == "inbound":
+                            if dd.get("event_type") == "fax.received" or str(p.get("status") or "") == "received":
+                                threading.Thread(target=fax_receive, args=(p,), daemon=True).start()
+                        elif p.get("fax_id"):
                             with db() as con: fax_update(con, p["fax_id"], p)
                     except Exception as e: sys.stderr.write("fax hook %r\n" % e)
                 b = json.dumps({"ok": ok}).encode()
@@ -4656,6 +4779,8 @@ if __name__ == "__main__":
     elif sys.argv[1:2] == ["report"]: report_main()
     elif sys.argv[1:2] == ["eod"]:            # eod [company id] [--dry] — end-of-day email to the owner (cron 6:05 pm Central)
         eod_report(int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else None, "--dry" in sys.argv)
+    elif sys.argv[1:2] == ["fax-number"]:      # fax-number <company id> [number] — list spare numbers / make one the company's fax number
+        fax_number_cli(sys.argv[2:])
     elif sys.argv[1:2] == ["sms-setup"]: sms_setup(os.environ.get("GSVOICE_CONF", "/etc/gsvoice/gsvoice.json"))
     elif sys.argv[1:2] == ["sinch-check"]:     # sinch-check [area code] — key works? trunk found? numbers for sale? (buys nothing)
         if not sinch_on(): print("Sinch API is not set up (run the installer and fill in the Sinch questions)"); sys.exit(1)

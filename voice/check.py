@@ -20,7 +20,7 @@ for u in us:
     kinds = sorted({("desk" if "-desk" in o else "computer" if "-web" in o else "app") for o in online})
     dnd = " DND ON" if "dnd" in cols and u["dnd"] else ""
     print(f"  {u['ext'] if 'ext' in cols else ''} {u['display_name'] if 'display_name' in cols else u['sip_user']}: {', '.join(kinds) or 'OFFLINE'}{dnd}")
-since = (dt.datetime.utcnow() - dt.timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+since = (dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
 ids = [u["sip_user"] for u in us]; q = ",".join("?" * len(ids))
 calls = con.execute(f"SELECT * FROM calls WHERE started_at>=? AND sip_user IN ({q})", (since, *ids)).fetchall() if ids else []
 inc = [c for c in calls if c["direction"] == "in"]; out = [c for c in calls if c["direction"] == "out"]
