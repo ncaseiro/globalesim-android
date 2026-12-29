@@ -176,6 +176,7 @@ def db():
     if "audio" not in ic: con.execute("ALTER TABLE call_insights ADD COLUMN audio TEXT")   # kept recordings (mp3 names), deleted after a few days
     fc = {r[1] for r in con.execute("PRAGMA table_info(faxes)")}
     if "direction" not in fc: con.execute("ALTER TABLE faxes ADD COLUMN direction TEXT DEFAULT 'out'")   # 'in' = a fax we received
+    if "highlights" not in ic: con.execute("ALTER TABLE call_insights ADD COLUMN highlights TEXT")   # JSON list: the key points of the call (My calls)
     for col in ("fu_done_at", "fu_done_by"):                 # Quarterback notes: a follow-up marked done
         if col not in ic: con.execute(f"ALTER TABLE call_insights ADD COLUMN {col} TEXT")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS customers_uname ON customers(uname) WHERE uname IS NOT NULL")
@@ -2745,7 +2746,10 @@ def insight_of(transcript, ctx):
               '"follow_up" (true only if someone at the office still has to do something or call someone back; false when the call only reached voicemail, an automated phone menu or a robocall and nobody was spoken to), '
               '"follow_note" (what exactly to do, with names, phone numbers, load/order details and day, or ""), '
               '"order_no" (an order / load number mentioned, digits only, or ""), "caller_name" (or ""), '
-              '"caller_role" ("driver", "carrier", "broker", "shipper", "customer" or "other"). Never invent facts that are not in the call.')
+              '"caller_role" ("driver", "carrier", "broker", "shipper", "customer" or "other"), '
+              '"highlights" (a list of 2-6 very short points to remember from the call: names, phone numbers, load/order numbers, rates and amounts, '
+              'pickup/delivery places and times, truck/trailer details, and anything our employee promised to do; [] if nothing worth noting). '
+              'Never invent facts that are not in the call.')
     out = ai_chat(sysmsg, f"Call details: {ctx}\n\nTranscript:\n{transcript[:12000]}")
     m = re.search(r"\{.*\}", out, re.S)
     j = json.loads(m.group(0)) if m else {}
@@ -2754,7 +2758,8 @@ def insight_of(transcript, ctx):
             "mood": str(j.get("mood") or "neutral").lower() if str(j.get("mood") or "").lower() in ("happy", "neutral", "upset") else "neutral",
             "follow_up": 1 if j.get("follow_up") in (True, "true", "yes", 1) else 0, "follow_note": str(j.get("follow_note") or "")[:300],
             "order_no": digits(str(j.get("order_no") or ""))[:12], "caller_name": str(j.get("caller_name") or "")[:80],
-            "caller_role": str(j.get("caller_role") or "other").lower()[:20]}
+            "caller_role": str(j.get("caller_role") or "other").lower()[:20],
+            "highlights": [str(x)[:200] for x in (j.get("highlights") if isinstance(j.get("highlights"), list) else [])][:6]}
 def insights_run(limit=20, quiet=False):
     """Cron (every 5 min): each finished recording → transcript + summary row in call_insights, then the audio is deleted."""
     d = REC_DIR()
@@ -2789,7 +2794,7 @@ def insights_run(limit=20, quiet=False):
                             (cid, cu["company_id"], call["started_at"], call["peer"], call["sip_user"], call["answered_by"] if "answered_by" in call.keys() else "",
                              call["dept"] if "dept" in call.keys() else "", secs, text, ins["summary"], ins["topic"], ins["mood"], ins["follow_up"], ins["follow_note"],
                              ins["order_no"], ins["caller_name"], ins["caller_role"], iso(now()), call["direction"]))
-                con.execute("UPDATE call_insights SET audio=? WHERE call_id=?", (",".join(audio), cid))
+                con.execute("UPDATE call_insights SET audio=?, highlights=? WHERE call_id=?", (",".join(audio), json.dumps(ins.get("highlights") or []), cid))
                 con.commit()
             os.remove(f); n += 1
         except Exception as e:
@@ -4557,6 +4562,23 @@ def api_route(method, path, q, body):
                     out.append({"id": r["call_id"], "at": r["started_at"], "dir": r["direction"] or "in", "phone": r["caller"], "name": r["caller_name"] or "",
                                 "who": names.get(who, ""), "order": r["order_no"] or "", "summary": r["summary"] or "", "todo": r["follow_note"] or ""})
                 return {"notes": out}
+            if sub == "mycalls" and method == "GET":            # My calls: this person's own calls with summary, key points and transcript (desk phone, Office and the cell app)
+                co = co_of(con, c)
+                if not co: return {"calls": []}
+                days = int(q.get("days")) if str(q.get("days") or "").isdigit() else 1
+                since = iso(now() - dt.timedelta(days=max(1, min(days, 14))))
+                rows = con.execute("""SELECT call_id, started_at, direction, caller, caller_name, secs, summary, highlights, follow_up, follow_note, fu_done_at, order_no, mood, transcript
+                                      FROM call_insights WHERE company_id=? AND started_at>=? AND (answered_by=? OR ((answered_by IS NULL OR answered_by='') AND line=?))
+                                      ORDER BY started_at DESC LIMIT 150""", (co["id"], since, u, u)).fetchall()
+                out = []
+                for r in rows:
+                    try: hl = json.loads(r["highlights"] or "[]")
+                    except ValueError: hl = []
+                    out.append({"id": r["call_id"], "at": r["started_at"], "dir": r["direction"] or "in", "phone": r["caller"], "name": r["caller_name"] or "",
+                                "secs": r["secs"] or 0, "summary": r["summary"] or "", "points": hl if isinstance(hl, list) else [], "order": r["order_no"] or "",
+                                "mood": r["mood"] or "neutral", "todo": (r["follow_note"] or "") if r["follow_up"] and not r["fu_done_at"] else "",
+                                "transcript": (r["transcript"] or "")[:20000]})
+                return {"calls": out}
             if sub == "qb_done" and method == "POST":           # mark a follow-up done (or undo)
                 co = co_of(con, c)
                 r = con.execute("SELECT * FROM call_insights WHERE call_id=? AND company_id=?", (int(body.get("id") or 0), co["id"] if co else -1)).fetchone()
