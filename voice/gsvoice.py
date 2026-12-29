@@ -2071,11 +2071,42 @@ def reg_watch():
         _reg["bad"] = 0 if ok else _reg["bad"] + 1
         prev = _reg["state"] or setting(con, "reg_state") or "ok"
         new = "ok" if ok else ("down" if _reg["bad"] >= 3 else prev)
+        if not ok and _reg["bad"] >= 2:                  # heal it ourselves: sign in again every 2 minutes, reload the module every 10
+            if _reg["bad"] % 10 == 6: ast_rx("module reload res_pjsip_outbound_registration.so")
+            elif _reg["bad"] % 2 == 0: ast_rx("pjsip send register carrier-reg")
         if new != prev:
+            threading.Thread(target=owner_page, args=(new,), daemon=True).start()
             event(con, "admin", "carrier_registered" if new == "ok" else "carrier_unregistered",
                   "signed in to Telnyx" if new == "ok" else ("registration: " + (line.strip()[:150] or "missing from the configuration")))
             set_setting(con, "reg_state", new)
         _reg["state"] = new; con.commit()
+
+def owner_page(state):
+    """Incoming calls down / back: call and text the owner's cell (outgoing calls still work while the Telnyx sign-in is lost)."""
+    try:
+        with db() as con:
+            cell = parse_nanp(digits(setting(con, "alert_cell") or C.get("alert_cell") or ""))
+            co = con.execute("SELECT * FROM companies WHERE status='active' ORDER BY id LIMIT 1").fetchone()
+            frm = co_main_did(con, co) if co else ""
+        if not cell or not frm: return
+        text = ("GlobaleSIM WARNING: incoming calls are OFFLINE (the phone server lost its Telnyx sign-in). It is retrying by itself. "
+                "Backup forwarding sends calls to your cell meanwhile.") if state == "down" else "GlobaleSIM: incoming calls are working again."
+        try:
+            msg = {"from": "+" + frm, "to": "+" + cell, "text": text}
+            if C["messaging_profile_id"]: msg["messaging_profile_id"] = C["messaging_profile_id"]
+            telnyx("POST", "/messages", msg)
+        except Exception as e: sys.stderr.write("owner text %r\n" % e)
+        if state != "down": return
+        snd = os.path.join(C["data_dir"], "alerts", "trunk-down")
+        if not os.path.isfile(snd + ".wav"):
+            tts("Warning. This is the Global e SIM phone server. Incoming calls are offline. The server is trying to reconnect by itself. "
+                "Please check the phone admin. Again: incoming calls are offline.", snd)
+        body = (f"Channel: PJSIP/+{cell}@carrier\nCallerID: <+{frm}>\nMaxRetries: 2\nRetryTime: 90\nWaitTime: 40\n"
+                f"Application: Playback\nData: {snd}&{snd}\nArchive: no\n")
+        tmp = "/var/spool/asterisk/tmp-gs-ownerpage"; out = "/var/spool/asterisk/outgoing/gs-ownerpage.call"
+        with open(tmp, "w") as f: f.write(body)
+        os.rename(tmp, out)
+    except Exception as e: sys.stderr.write("owner_page %r\n" % e)
 
 def alert_loop():
     """Every minute: email new alert events to the owner (via the website), at most one per kind per 30 min; check the Telnyx balance."""
@@ -4779,6 +4810,11 @@ if __name__ == "__main__":
     elif sys.argv[1:2] == ["report"]: report_main()
     elif sys.argv[1:2] == ["eod"]:            # eod [company id] [--dry] — end-of-day email to the owner (cron 6:05 pm Central)
         eod_report(int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else None, "--dry" in sys.argv)
+    elif sys.argv[1:2] == ["alert-cell"]:      # alert-cell <10-digit cell> [--test] — who gets a call + text when incoming calls go offline
+        with db() as con:
+            if len(sys.argv) > 2 and sys.argv[2] != "--test": set_setting(con, "alert_cell", parse_nanp(digits(sys.argv[2])) or ""); con.commit()
+            print("Alert cell:", setting(con, "alert_cell") or "(none)")
+        if "--test" in sys.argv: owner_page("down"); print("Test call and text sent.")
     elif sys.argv[1:2] == ["fax-number"]:      # fax-number <company id> [number] — list spare numbers / make one the company's fax number
         fax_number_cli(sys.argv[2:])
     elif sys.argv[1:2] == ["sms-setup"]: sms_setup(os.environ.get("GSVOICE_CONF", "/etc/gsvoice/gsvoice.json"))
